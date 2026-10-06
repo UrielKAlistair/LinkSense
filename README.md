@@ -14,6 +14,3 @@ joining one AP.
 
 The problem, the simulator and the results are described in
 [the report](report/simulator_v1_ieee.pdf).
-
----
-
