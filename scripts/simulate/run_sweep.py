@@ -91,6 +91,11 @@ def parse_args():
     parser.add_argument("--session-shape", type=float, default=0.0,
                         help="Pareto shape of session and pause lengths; "
                              "0 keeps them exponential")
+    parser.add_argument("--station-airtime", action="store_true",
+                        help="record every AP's and station's airtime, MPDUs and "
+                             "queue occupancy in metadata.json")
+    parser.add_argument("--no-observation", action="store_true",
+                        help="write only metadata.json, not observation.csv and chanbusy.csv")
     parser.add_argument("--timeout", type=float, default=1800.0,
                         help="seconds one run may take")
     return parser.parse_args()
@@ -158,7 +163,7 @@ def sample_topology(rng: random.Random) -> dict:
 def simulate_scan(args, scan: Scan) -> tuple[int, int]:
     """Simulates the scan's runs; returns how many it ran and how many failed."""
     drawn = simulate(args, f"{scan.tag}__draw", scan.arguments,
-                     {"targetAP": -1, "captureObs": 1})
+                     {"targetAP": -1, "captureObs": int(not args.no_observation)})
     if drawn is None:
         return 1, 1
 
@@ -183,8 +188,10 @@ def simulate(args, tag: str, arguments: dict, extra: dict) -> dict | None:
     """Runs the simulator once and returns its metadata, or None if it failed."""
     metadata_path = args.out_dir / tag / "metadata.json"
     if not metadata_path.exists():
+        flags = {"printStationAirtime": 1} if args.station_airtime else {}
         command = [str(args.binary), f"--outDir={args.out_dir}", f"--runTag={tag}",
-                   *(f"--{name}={value}" for name, value in {**arguments, **extra}.items())]
+                   *(f"--{name}={value}"
+                     for name, value in {**arguments, **extra, **flags}.items())]
         try:
             result = subprocess.run(command, capture_output=True, text=True,
                                     timeout=args.timeout)

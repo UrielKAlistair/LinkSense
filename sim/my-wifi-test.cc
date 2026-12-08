@@ -18,6 +18,7 @@
 #include "ns3/string.h"
 #include "ns3/uinteger.h"
 #include "ns3/wifi-mac-header.h"
+#include "ns3/wifi-mac-queue.h"
 #include "ns3/wifi-mac.h"
 #include "ns3/wifi-mpdu.h"
 #include "ns3/wifi-net-device.h"
@@ -75,6 +76,11 @@ namespace
 //                      then stations, then the candidate) and exits
 //   printSessionsAtJoin  1 simulates up to the join, prints 1 or 0 per
 //                      station for whether it is in a session then, and exits
+//   printStationAirtime  1 also records, for every AP and background station,
+//                      its transmit airtime, data MPDUs sent and acked, and
+//                      the fraction of time its best-effort queue was
+//                      non-empty, over the listening window and over the
+//                      label window, as "stations" in metadata.json
 //   outDir, runTag     where the outputs go
 //
 // Drawn inside from the seeds:
@@ -194,6 +200,7 @@ struct RunConfig
     bool redrawSessions{false};
     bool printLossMatrix{false};
     bool printSessionsAtJoin{false};
+    bool printStationAirtime{false};
     std::string outDir{"runs"};
     std::string runTag;
     bool captureObservation{true};
@@ -284,6 +291,9 @@ ParseRunConfig(int argc, char* argv[])
     cmd.AddValue("printSessionsAtJoin",
                  "1 simulates up to the join, prints which stations are in a session, and exits",
                  config.printSessionsAtJoin);
+    cmd.AddValue("printStationAirtime",
+                 "1 adds per-station airtime, MPDU and queue statistics to metadata.json",
+                 config.printStationAirtime);
     cmd.AddValue("outDir", "directory under which the run directory is written", config.outDir);
     cmd.AddValue("runTag", "run directory name", config.runTag);
     cmd.AddValue("captureObs",
@@ -1012,6 +1022,192 @@ struct CandidateOutcome
 
 CandidateOutcome gCandidate;
 
+// What one AP or background station did in a window.
+struct WindowActivity
+{
+    double transmitSeconds{0.0};
+    uint64_t dataFramesSent{0};
+    uint64_t dataFramesAcked{0};
+    double queueBusySeconds{0.0}; // time the best-effort queue held a frame
+};
+
+// Per-device tracing behind printStationAirtime. The listening window is
+// [kObservationStartS, kCandidateStartS]; the label window runs from the
+// candidate's association to kSimulationStopS.
+struct StationTrace
+{
+    Ptr<WifiNetDevice> device;
+    bool isAp{false};
+    uint32_t apIndex{0};
+    uint32_t channel{0};
+    WindowActivity listening;
+    WindowActivity label;
+    bool queueBusy{false};
+    double queueBusySince{0.0};
+    double lastTransmitEnd{0.0};
+};
+
+std::vector<StationTrace> gStations;
+double gLabelWindowStart{-1.0}; // stays -1 until the candidate associates
+
+// Length of [from, to] inside [windowStart, windowEnd].
+double
+Overlap(double from, double to, double windowStart, double windowEnd)
+{
+    return std::max(0.0, std::min(to, windowEnd) - std::max(from, windowStart));
+}
+
+// Activity at time now belongs to the listening window, to the label window,
+// or to neither.
+WindowActivity*
+WindowAt(StationTrace& station, double now)
+{
+    if (now >= kObservationStartS && now < kCandidateStartS)
+    {
+        return &station.listening;
+    }
+    if (gLabelWindowStart >= 0.0 && now >= gLabelWindowStart && now < kSimulationStopS)
+    {
+        return &station.label;
+    }
+    return nullptr;
+}
+
+// Adds the busy time in [from, to] to both windows.
+void
+AddQueueBusy(StationTrace& station, double from, double to)
+{
+    station.listening.queueBusySeconds += Overlap(from, to, kObservationStartS, kCandidateStartS);
+    if (gLabelWindowStart >= 0.0)
+    {
+        station.label.queueBusySeconds += Overlap(from, to, gLabelWindowStart, kSimulationStopS);
+    }
+}
+
+// Called with the queue's size right after it changed.
+void
+StationQueueChanged(std::size_t index)
+{
+    StationTrace& station = gStations[index];
+    double now = Simulator::Now().GetSeconds();
+    bool busy = station.device->GetMac()->GetTxopQueue(AC_BE)->GetNPackets() > 0;
+    if (busy == station.queueBusy)
+    {
+        return;
+    }
+    if (station.queueBusy)
+    {
+        AddQueueBusy(station, station.queueBusySince, now);
+    }
+    station.queueBusy = busy;
+    station.queueBusySince = now;
+}
+
+void
+StationQueueEvent(std::size_t index, Ptr<const WifiMpdu>)
+{
+    StationQueueChanged(index);
+}
+
+void
+StationTransmits(std::size_t index, WifiConstPsduMap psduMap, WifiTxVector, double)
+{
+    StationTrace& station = gStations[index];
+    if (WindowActivity* window = WindowAt(station, Simulator::Now().GetSeconds()))
+    {
+        for (const auto& [staId, psdu] : psduMap)
+        {
+            for (std::size_t i = 0; i < psdu->GetNMpdus(); ++i)
+            {
+                if (psdu->GetHeader(i).IsQosData())
+                {
+                    window->dataFramesSent += 1;
+                }
+            }
+        }
+    }
+}
+
+void
+StationAcked(std::size_t index, Ptr<const WifiMpdu> mpdu)
+{
+    StationTrace& station = gStations[index];
+    if (WindowActivity* window = WindowAt(station, Simulator::Now().GetSeconds()))
+    {
+        if (mpdu->GetHeader().IsQosData())
+        {
+            window->dataFramesAcked += 1;
+        }
+    }
+}
+
+// The PHY reports a state's start and duration when the state begins.
+void
+StationPhyState(std::size_t index, Time start, Time duration, WifiPhyState state)
+{
+    if (state != WifiPhyState::TX)
+    {
+        return;
+    }
+    StationTrace& station = gStations[index];
+    double from = start.GetSeconds();
+    double to = from + duration.GetSeconds();
+    station.lastTransmitEnd = to;
+    station.listening.transmitSeconds += Overlap(from, to, kObservationStartS, kCandidateStartS);
+    if (gLabelWindowStart >= 0.0)
+    {
+        station.label.transmitSeconds += Overlap(from, to, gLabelWindowStart, kSimulationStopS);
+    }
+}
+
+void
+TraceStation(const Ptr<WifiNetDevice>& device, bool isAp, uint32_t apIndex, uint32_t channel)
+{
+    std::size_t index = gStations.size();
+    gStations.push_back({device, isAp, apIndex, channel});
+    Ptr<WifiMac> mac = device->GetMac();
+    mac->TraceConnectWithoutContext("AckedMpdu", MakeBoundCallback(&StationAcked, index));
+    device->GetPhy()->TraceConnectWithoutContext("PhyTxPsduBegin",
+                                                 MakeBoundCallback(&StationTransmits, index));
+    device->GetPhy()->GetState()->TraceConnectWithoutContext(
+        "State",
+        MakeBoundCallback(&StationPhyState, index));
+    // Enqueue fires after the size grows; Dequeue and Drop after it shrinks.
+    // A frame stays queued while in flight, so "non-empty" includes frames
+    // sent and not yet acked.
+    Ptr<WifiMacQueue> queue = mac->GetTxopQueue(AC_BE);
+    queue->TraceConnectWithoutContext("Enqueue", MakeBoundCallback(&StationQueueEvent, index));
+    queue->TraceConnectWithoutContext("Dequeue", MakeBoundCallback(&StationQueueEvent, index));
+    queue->TraceConnectWithoutContext("Drop", MakeBoundCallback(&StationQueueEvent, index));
+}
+
+// The label window opens when the candidate associates: queue time and a
+// transmission already under way are counted from this moment on.
+void
+OpenStationLabelWindow()
+{
+    double now = Simulator::Now().GetSeconds();
+    gLabelWindowStart = now;
+    for (StationTrace& station : gStations)
+    {
+        station.label.transmitSeconds += Overlap(now, station.lastTransmitEnd, now, kSimulationStopS);
+    }
+}
+
+// Closes every open busy period at the end of the run.
+void
+CloseStationQueues()
+{
+    for (StationTrace& station : gStations)
+    {
+        if (station.queueBusy)
+        {
+            AddQueueBusy(station, station.queueBusySince, kSimulationStopS);
+            station.queueBusy = false;
+        }
+    }
+}
+
 void
 GenerateCandidateTraffic(Ptr<Socket> socket, Time packetInterval)
 {
@@ -1038,6 +1234,7 @@ CandidateAssociated(Mac48Address apAddress)
     {
         gCandidate.association.time = Simulator::Now().GetSeconds();
         gCandidate.association.ap = apAddress;
+        OpenStationLabelWindow();
     }
 }
 
@@ -1416,8 +1613,29 @@ main(int argc, char* argv[])
         return 0;
     }
 
+    if (config.printStationAirtime)
+    {
+        for (uint32_t ap = 0; ap < config.nAps; ++ap)
+        {
+            TraceStation(DynamicCast<WifiNetDevice>(apGroupDevices[ap].Get(0)),
+                         true,
+                         ap,
+                         apChannel[ap]);
+        }
+        for (uint32_t sta = 0; sta < nStas; ++sta)
+        {
+            uint32_t ap = topology.staAssociatedAp[sta];
+            TraceStation(DynamicCast<WifiNetDevice>(
+                             apGroupDevices[ap].Get(staSlotInGroup[sta])),
+                         false,
+                         ap,
+                         apChannel[ap]);
+        }
+    }
+
     Simulator::Stop(Seconds(kSimulationStopS));
     Simulator::Run();
+    CloseStationQueues();
 
     // -----------------------------------------------------------------------
     // Throughput label and structured run metadata.
@@ -1518,6 +1736,33 @@ main(int argc, char* argv[])
                  << (sta + 1 < nStas ? ",\n" : "\n");
     }
     metadata << "  ],\n";
+
+    if (config.printStationAirtime)
+    {
+        auto writeWindow = [&metadata](const char* name, const WindowActivity& window, double length) {
+            metadata << "\"" << name << "_transmit_seconds\": " << window.transmitSeconds
+                     << ", \"" << name << "_data_frames_sent\": " << window.dataFramesSent
+                     << ", \"" << name << "_data_frames_acked\": " << window.dataFramesAcked
+                     << ", \"" << name << "_queue_busy_fraction\": "
+                     << (length > 0.0 ? window.queueBusySeconds / length : 0.0);
+        };
+        double listeningLength = kCandidateStartS - kObservationStartS;
+        double labelLength = isAssociated ? kSimulationStopS - association.time : 0.0;
+        metadata << "  \"stations\": [\n";
+        for (std::size_t i = 0; i < gStations.size(); ++i)
+        {
+            const StationTrace& station = gStations[i];
+            metadata << "    {\"node_id\": " << station.device->GetNode()->GetId()
+                     << ", \"role\": \"" << (station.isAp ? "ap" : "sta")
+                     << "\", \"ap\": " << station.apIndex
+                     << ", \"channel\": " << station.channel << ", ";
+            writeWindow("listening", station.listening, listeningLength);
+            metadata << ", ";
+            writeWindow("label", station.label, labelLength);
+            metadata << "}" << (i + 1 < gStations.size() ? ",\n" : "\n");
+        }
+        metadata << "  ],\n";
+    }
 
     metadata << "  \"candidate\": {\n";
     metadata << "    \"target_ap\": " << targetAp << ",\n";
