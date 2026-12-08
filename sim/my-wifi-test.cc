@@ -121,20 +121,27 @@ constexpr uint32_t kPacketSize = 1250;
 constexpr uint32_t kTcpSegmentBytes = 1448;
 
 // The floor is kRoomRows rows of square rooms. Radio loss between two points
-// follows the TGax residential model at 5 GHz: free-space-like up to the
+// follows the TGax residential model at 2.4 GHz: free-space-like up to the
 // breakpoint, a steeper slope beyond it, and a fixed loss per wall crossed.
 constexpr uint32_t kRoomRows = 2;
 constexpr double kRoomSizeM = 10.0;
 constexpr double kWallLossDb = 5.0;
 constexpr double kBreakpointM = 5.0;
-constexpr double kLossAtOneMetreDb = 46.425; // 40.05 + 20 log10(5 / 2.4)
+constexpr double kLossAtOneMetreDb = 40.05;
 constexpr double kSlopeBeyondBreakpoint = 35.0;
 // Log-normal shadowing sigma. One draw per unordered node pair, fixed for the
 // whole run, applied both by the association model and by the simulated
 // channel, so the power a station used to pick its AP is the power the channel
 // then delivers.
 constexpr double kLinkShadowingDb = 5.0;
-constexpr double kTxPowerDbm = 16.0;
+
+// Transmit power and antenna gain, the TGax common parameters. A station's
+// gain applies when it transmits and when it receives; the candidate and its
+// listening radios are stations.
+constexpr double kApTxPowerDbm = 20.0;
+constexpr double kStaTxPowerDbm = 15.0;
+constexpr double kApAntennaGainDb = 0.0;
+constexpr double kStaAntennaGainDb = -2.0;
 
 // A drawn target AP is one whose mean received power at the candidate is at
 // least this: 6 dB under the level at which a radio detects a preamble, so
@@ -166,15 +173,21 @@ constexpr double kSessionMaxS = 30.0;
 // resolution at which real clients export channel busy time.
 constexpr double kBusyBucketS = 0.001;
 
-// Four non-overlapping 20 MHz channels in the 5 GHz band; each AP draws one
-// uniformly at random, and the candidate listens on all four.
-const std::vector<uint8_t> kApChannels = {36, 40, 44, 48};
+// The three non-overlapping 20 MHz channels of the 2.4 GHz band; each AP
+// draws one uniformly at random, and the candidate listens on all three.
+const std::vector<uint8_t> kApChannels = {1, 6, 11};
+constexpr WifiPhyBand kApBand = WIFI_PHY_BAND_2_4GHZ;
 
 // A channel no AP occupies. The candidate's association radio parks here until
 // 8 s so it hears nothing and consumes no fading RNG draws, which is what keeps
-// everything before 8 s independent of targetAP. Scanner radios move here when
-// the listening window ends.
+// everything before 8 s independent of targetAP. It lies in the 5 GHz band
+// because no 2.4 GHz channel is quiet: ns-3 delivers a transmission to every
+// radio whose channel meets the transmit band widened by a guard on each side
+// (20 MHz for OFDM, 10 MHz for DSSS), which from 1, 6 and 11 covers the whole
+// 2.4 GHz band. A radio on 5 GHz is filtered out before
+// the loss models run, so it draws nothing from them.
 constexpr uint8_t kParkChannel = 149;
+constexpr WifiPhyBand kParkBand = WIFI_PHY_BAND_5GHZ;
 
 // Spreads nearby seeds apart before an offset picks one random stream.
 constexpr uint32_t kSeedSpread = 2654435761u;
@@ -475,7 +488,9 @@ BuildTopology(const RunConfig& config)
     std::vector<uint32_t> audibleAps;
     for (uint32_t ap = 0; ap < config.nAps; ++ap)
     {
-        topology.candidateApRxDbm.push_back(kTxPowerDbm - topology.lossDb[candidateIndex][ap]);
+        topology.candidateApRxDbm.push_back(kApTxPowerDbm + kApAntennaGainDb -
+                                            topology.lossDb[candidateIndex][ap] +
+                                            kStaAntennaGainDb);
         if (topology.candidateApRxDbm[ap] >= kDrawnTargetFloorDbm)
         {
             audibleAps.push_back(ap);
@@ -501,12 +516,13 @@ BuildTopology(const RunConfig& config)
     return topology;
 }
 
-// ns-3's ChannelSettings attribute string for a 20 MHz 5 GHz channel:
+// ns-3's ChannelSettings attribute string for a 20 MHz channel:
 // {channel number, width in MHz, band, index of the primary 20 MHz channel}.
 std::string
-ChannelSettings(uint8_t number)
+ChannelSettings(uint8_t number, WifiPhyBand band)
 {
-    return "{" + std::to_string(number) + ", 20, BAND_5GHZ, 0}";
+    return "{" + std::to_string(number) + ", 20, " +
+           (band == WIFI_PHY_BAND_2_4GHZ ? "BAND_2_4GHZ" : "BAND_5GHZ") + ", 0}";
 }
 
 std::string
@@ -628,7 +644,7 @@ class ObservationRecorder
                 double start = bucket * kBusyBucketS;
                 double end = std::min(kWindowS, (bucket + 1) * kBusyBucketS);
                 channelBusy << start << ',' << end << ',' << radio.channel << ','
-                            << (5000 + 5 * radio.channel) << ','
+                            << (2407 + 5 * radio.channel) << ','
                             << radio.busy.CCABusyFraction(bucket, end - start) << '\n';
             }
         }
@@ -725,7 +741,7 @@ class ObservationRecorder
         // behind one preamble, so only its first frame is charged for the
         // preamble.
         Time duration =
-            WifiPhy::CalculateTxDuration(copy->GetSize(), txVector, WIFI_PHY_BAND_5GHZ);
+            WifiPhy::CalculateTxDuration(copy->GetSize(), txVector, kApBand);
         if (aMpdu.type == MIDDLE_MPDU_IN_AGGREGATE || aMpdu.type == LAST_MPDU_IN_AGGREGATE)
         {
             duration -= WifiPhy::CalculatePhyPreambleAndHeaderDuration(txVector);
@@ -1371,16 +1387,21 @@ main(int argc, char* argv[])
     // adds power in a receiver's band and can register in its carrier sense.
     SpectrumWifiPhyHelper wifiPhy;
     wifiPhy.SetChannel(sharedChannel);
-    wifiPhy.Set("TxPowerStart", DoubleValue(kTxPowerDbm));
-    wifiPhy.Set("TxPowerEnd", DoubleValue(kTxPowerDbm));
+    auto setRadio = [&wifiPhy](double txPowerDbm, double antennaGainDb) {
+        wifiPhy.Set("TxPowerStart", DoubleValue(txPowerDbm));
+        wifiPhy.Set("TxPowerEnd", DoubleValue(txPowerDbm));
+        wifiPhy.Set("TxGain", DoubleValue(antennaGainDb));
+        wifiPhy.Set("RxGain", DoubleValue(antennaGainDb));
+    };
 
     WifiMacHelper wifiMac;
     std::vector<NetDeviceContainer> apGroupDevices(config.nAps);
     std::vector<uint32_t> apStaCount(config.nAps, 0);
 
+    setRadio(kApTxPowerDbm, kApAntennaGainDb);
     for (uint32_t ap = 0; ap < config.nAps; ++ap)
     {
-        wifiPhy.Set("ChannelSettings", StringValue(ChannelSettings(apChannel[ap])));
+        wifiPhy.Set("ChannelSettings", StringValue(ChannelSettings(apChannel[ap], kApBand)));
         wifiMac.SetType("ns3::ApWifiMac", "Ssid", SsidValue(apSsid[ap]));
         apGroupDevices[ap].Add(wifi.Install(wifiPhy, wifiMac, apNodes.Get(ap)));
     }
@@ -1388,10 +1409,11 @@ main(int argc, char* argv[])
     // Where each station's device sits in its AP's group, which is where its
     // address will sit among the group's addresses.
     std::vector<uint32_t> staSlotInGroup(nStas);
+    setRadio(kStaTxPowerDbm, kStaAntennaGainDb);
     for (uint32_t sta = 0; sta < nStas; ++sta)
     {
         uint32_t ap = topology.staAssociatedAp[sta];
-        wifiPhy.Set("ChannelSettings", StringValue(ChannelSettings(apChannel[ap])));
+        wifiPhy.Set("ChannelSettings", StringValue(ChannelSettings(apChannel[ap], kApBand)));
         wifiMac.SetType("ns3::StaWifiMac", "Ssid", SsidValue(apSsid[ap]));
         staSlotInGroup[sta] = apGroupDevices[ap].GetN();
         apGroupDevices[ap].Add(wifi.Install(wifiPhy, wifiMac, backgroundNodes.Get(sta)));
@@ -1404,7 +1426,7 @@ main(int argc, char* argv[])
     std::vector<Ptr<WifiNetDevice>> scannerDevices;
     for (uint32_t channel : occupiedChannels)
     {
-        wifiPhy.Set("ChannelSettings", StringValue(ChannelSettings(channel)));
+        wifiPhy.Set("ChannelSettings", StringValue(ChannelSettings(channel, kApBand)));
         wifiMac.SetType("ns3::StaWifiMac",
                         "Ssid",
                         SsidValue(Ssid("scanner-never-associates")),
@@ -1417,7 +1439,7 @@ main(int argc, char* argv[])
     // The candidate's association radio waits on kParkChannel with an SSID no
     // AP uses. At kCandidateStartS it moves to targetAP's channel and takes its
     // SSID (scheduled below), then associates through the normal procedure.
-    wifiPhy.Set("ChannelSettings", StringValue(ChannelSettings(kParkChannel)));
+    wifiPhy.Set("ChannelSettings", StringValue(ChannelSettings(kParkChannel, kParkBand)));
     wifiMac.SetType("ns3::StaWifiMac",
                     "Ssid",
                     SsidValue(Ssid("pending-join")),
@@ -1556,7 +1578,7 @@ main(int argc, char* argv[])
     Simulator::Schedule(Seconds(kCandidateStartS),
                         setOperatingChannel,
                         candidateDevice->GetPhy(),
-                        WifiPhy::ChannelTuple{apChannel[targetAp], 20, WIFI_PHY_BAND_5GHZ, 0});
+                        WifiPhy::ChannelTuple{apChannel[targetAp], 20, kApBand, 0});
     Simulator::Schedule(Seconds(kCandidateStartS),
                         &WifiMac::SetSsid,
                         candidateDevice->GetMac(),
@@ -1587,14 +1609,13 @@ main(int argc, char* argv[])
         recorder.emplace(runDir, scannerDevices, occupiedChannels);
     }
 
-    // When the listening window closes, the scanners move to the park channel:
-    // nothing they hear afterwards is recorded.
+    // When the listening window closes, the scanners switch off and hear
+    // nothing more. They stay tuned: a radio retuned to 5 GHz could still be
+    // handed a 2.4 GHz transmission already in flight, whose spectrum it cannot
+    // read.
     for (const auto& scanner : scannerDevices)
     {
-        Simulator::Schedule(Seconds(kCandidateStartS),
-                            setOperatingChannel,
-                            scanner->GetPhy(),
-                            WifiPhy::ChannelTuple{kParkChannel, 20, WIFI_PHY_BAND_5GHZ, 0});
+        Simulator::Schedule(Seconds(kCandidateStartS), &WifiPhy::SetOffMode, scanner->GetPhy());
     }
 
     std::cout << "run=" << config.runTag << " topologySeed=" << config.topologySeed
@@ -1690,7 +1711,10 @@ main(int argc, char* argv[])
     metadata << "    \"bg_total_offered_mbps\": " << totalOfferedMbps << ",\n";
     metadata << "    \"wall_loss_db\": " << kWallLossDb << ",\n";
     metadata << "    \"link_shadowing_db\": " << kLinkShadowingDb << ",\n";
-    metadata << "    \"tx_power_dbm\": " << kTxPowerDbm << ",\n";
+    metadata << "    \"ap_tx_power_dbm\": " << kApTxPowerDbm << ",\n";
+    metadata << "    \"sta_tx_power_dbm\": " << kStaTxPowerDbm << ",\n";
+    metadata << "    \"ap_antenna_gain_db\": " << kApAntennaGainDb << ",\n";
+    metadata << "    \"sta_antenna_gain_db\": " << kStaAntennaGainDb << ",\n";
     metadata << "    \"packet_size\": " << kPacketSize << ",\n";
     metadata << "    \"candidate_offered_mbps\": " << kCandidateOfferedMbps << ",\n";
     metadata << "    \"background_start_time\": " << kBackgroundStartS << ",\n";

@@ -51,7 +51,7 @@ class CellGridModel(nn.Module):
     compare = True
 
     def __init__(self, n_frame_features: int, n_aggregates: int, n_descriptor: int,
-                 n_dwells: int = 52, width: int = 64, heads: int = 4,
+                 n_dwells: int, width: int = 64, heads: int = 4,
                  cell_heads: int = 2, layers: int = 2, decoder_layers: int = 2,
                  dropout: float = 0.1, readout_bias: bool = True,
                  encoder_bias: bool = True, tag_mode: str = "codes",

@@ -9,7 +9,7 @@ INPUT, from the run directory that recorded the scan
 
 PROCESS, in memory, in project()
   1. Round every frame's RSSI to a whole dBm, the resolution a device reports.
-  2. Schedule a sweep: one radio dwells on channels 36, 40, 44 and 48 in a
+  2. Schedule a sweep: one radio dwells on channels 1, 6 and 11 in a
      random order, 110 ms per dwell, for as many whole passes as the window
      holds, the last dwell ending at the window end.
   3. Keep a frame, and a chanbusy.csv millisecond, only if the radio was on its
@@ -39,7 +39,7 @@ TYPE_MGMT, TYPE_CTRL, TYPE_DATA = 0, 1, 2
 # The channels the client radio visits, whether or not an AP is on them.
 # Taking them from the deployment instead would tell the model how many channels
 # are occupied. Must match kApChannels in sim/my-wifi-test.cc.
-SCAN_CHANNELS = (36, 40, 44, 48)
+SCAN_CHANNELS = (1, 6, 11)
 
 # One dwell on a channel, and the deaf time at its start while the radio retunes.
 DWELL_MS = 110.0
@@ -57,7 +57,12 @@ MISSING_RSSI_DBM = -100.0
 
 
 def channel_of_freq(freq_mhz: int) -> int:
-    return (freq_mhz - 5000) // 5
+    """The scan channel centred on freq_mhz. A recording from another band,
+    such as the 5 GHz corpus data/runs_v2, raises."""
+    channel = (freq_mhz - 2407) // 5
+    if channel not in SCAN_CHANNELS:
+        raise ValueError(f"{freq_mhz} MHz is not on a scan channel {SCAN_CHANNELS}")
+    return channel
 
 
 def describe(all_channels: bool) -> str:
@@ -136,7 +141,7 @@ def sweep_schedule(window: float, rng: random.Random) -> tuple[list[int], float]
 
     As many whole passes over SCAN_CHANNELS as fit in the window, every pass in
     one order shuffled per scan, the last dwell ending at the window end, when
-    the client joins. A 6 s window holds 13 passes, 52 dwells, from 280 ms.
+    the client joins. A 6 s window holds 18 passes, 54 dwells, from 60 ms.
     """
     order = list(SCAN_CHANNELS)
     rng.shuffle(order)

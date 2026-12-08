@@ -154,7 +154,7 @@ def build_model(cache: Cache, args: argparse.Namespace) -> CellModel:
     """An untrained model of the kind --model names, sized to the cache."""
     sizes = (len(cache.frame_names), len(cache.aggregate_names), len(cache.descriptor_names))
     if args.model == "binned":
-        return BinnedModel(len(cache.aggregate_names)).to(args.device)
+        return BinnedModel(len(cache.aggregate_names), cache.n_dwells).to(args.device)
 
     reader = None
     if args.grid_reader == "llm":
@@ -169,7 +169,7 @@ def build_model(cache: Cache, args: argparse.Namespace) -> CellModel:
     shared = dict(readout_bias=not args.no_readout_bias,
                   encoder_bias=not args.no_encoder_bias, tag_mode=args.tag_mode,
                   tag_scale=args.tag_scale, grid_reader=reader,
-                  layers=0 if reader else 2)
+                  layers=0 if reader else 2, n_dwells=cache.n_dwells)
     if args.model == "joint_ap":
         return JointAPModel(*sizes, n_identities=args.identities,
                             ap_identity_tag=not args.no_identity_tag,
@@ -357,6 +357,8 @@ class Cache:
         self.scans = [read_scan(cache_dir / f"{scan_id}.npz", scan_id, topology_id,
                                 offset_column)
                       for scan_id, topology_id in zip(index["scan_ids"], self.topology_ids)]
+        # Every scan's window holds the same sweep.
+        self.n_dwells = len(self.scans[0].dwell_channel)
 
 
 def read_scan(path: Path, scan_id: str, topology_id: str,

@@ -5,6 +5,7 @@ import unittest
 
 import torch
 
+from scripts.common.projection import SCAN_CHANNELS
 from scripts.tf.binned_model import BinnedModel, binned_view
 from scripts.tf.joint_ap_model import JointAPModel
 from scripts.tf.layers import POSITION_WIDTH, CellBatch, FrameEncoder
@@ -12,7 +13,8 @@ from scripts.tf.target_ap_model import (CO_CHANNEL_AP, OTHER_AP, TARGET_AP,
                                            TargetAPModel, roles)
 
 FRAME_FEATURES, AGGREGATES, DESCRIPTOR, CCA_SAMPLES = 9, 16, 10, 109
-CHANNELS = torch.tensor([36, 40, 44, 48])
+CHANNELS = torch.tensor(SCAN_CHANNELS)
+N_DWELLS = 54
 MEMBERS, FRAMES, SCANS = 12, 80, 2
 # The grid models read any batch; the binned model assumes what every cached
 # scan holds, one channel cell per dwell and one cell per AP per dwell on its
@@ -39,12 +41,12 @@ def make_batch(aps=4, cells=24, seed=0) -> CellBatch:
         cell_aggregates=torch.randn(SCANS, cells, AGGREGATES, generator=g),
         cell_cca=torch.rand(SCANS, cells, CCA_SAMPLES, generator=g),
         cell_is_channel=torch.rand(SCANS, cells, generator=g) > 0.5,
-        cell_dwell=torch.randint(0, 52, (SCANS, cells), generator=g),
-        cell_channel=CHANNELS[torch.randint(0, 4, (SCANS, cells), generator=g)],
+        cell_dwell=torch.randint(0, N_DWELLS, (SCANS, cells), generator=g),
+        cell_channel=CHANNELS[torch.randint(0, len(CHANNELS), (SCANS, cells), generator=g)],
         cell_ap_identity=torch.randint(0, aps, (SCANS, cells), generator=g),
         cell_mask=torch.ones(SCANS, cells, dtype=torch.bool),
         descriptors=torch.randn(SCANS, aps, DESCRIPTOR, generator=g),
-        ap_channel=CHANNELS[torch.randint(0, 4, (SCANS, aps), generator=g)],
+        ap_channel=CHANNELS[torch.randint(0, len(CHANNELS), (SCANS, aps), generator=g)],
         ap_identity=torch.arange(aps).repeat(SCANS, 1),
         ap_mask=torch.ones(SCANS, aps, dtype=torch.bool))
 
@@ -59,7 +61,7 @@ def with_padded_cells(batch: CellBatch, extra: int) -> CellBatch:
             continue
         # Padding still has to be in range: the model looks its tags up in
         # embeddings before ever consulting the mask.
-        limits = {"cell_dwell": 52, "cell_ap_identity": 16, "cell_members": FRAMES}
+        limits = {"cell_dwell": N_DWELLS, "cell_ap_identity": 16, "cell_members": FRAMES}
         shape = (value.shape[0], extra) + value.shape[2:]
         if field.name == "cell_mask":
             tail = torch.zeros(shape, dtype=torch.bool)
@@ -68,7 +70,7 @@ def with_padded_cells(batch: CellBatch, extra: int) -> CellBatch:
         elif value.dtype.is_floating_point:
             tail = torch.randn(shape, generator=g)
         elif field.name == "cell_channel":
-            tail = CHANNELS[torch.randint(0, 4, shape, generator=g)]
+            tail = CHANNELS[torch.randint(0, len(CHANNELS), shape, generator=g)]
         else:
             tail = torch.randint(0, limits[field.name], shape, generator=g,
                                  dtype=value.dtype)
@@ -84,7 +86,7 @@ def with_padded_aps(batch: CellBatch, extra: int) -> CellBatch:
                                torch.randn(SCANS, extra, DESCRIPTOR, generator=g)], dim=1),
         ap_channel=torch.cat(
             [batch.ap_channel,
-             CHANNELS[torch.randint(0, 4, (SCANS, extra), generator=g)]], dim=1),
+             CHANNELS[torch.randint(0, len(CHANNELS), (SCANS, extra), generator=g)]], dim=1),
         ap_identity=torch.cat(
             [batch.ap_identity,
              torch.randint(0, 16, (SCANS, extra), generator=g)], dim=1),
@@ -95,13 +97,13 @@ def with_padded_aps(batch: CellBatch, extra: int) -> CellBatch:
 def model_for(model_class, seed=0):
     torch.manual_seed(seed)
     if model_class is BinnedModel:
-        return BinnedModel(AGGREGATES).eval()
-    return model_class(FRAME_FEATURES, AGGREGATES, DESCRIPTOR).eval()
+        return BinnedModel(AGGREGATES, N_DWELLS).eval()
+    return model_class(FRAME_FEATURES, AGGREGATES, DESCRIPTOR, n_dwells=N_DWELLS).eval()
 
 
 def two_channel_scan() -> CellBatch:
-    """One scan of three dwells on channels 36, 40 and 36, and two discovered
-    APs under identities 0 and 9, on channels 36 and 40; channel cells carry
+    """One scan of three dwells on channels 1, 6 and 1, and two discovered
+    APs under identities 0 and 9, on channels 1 and 6; channel cells carry
     identity 0 too, as make_batch writes them. Cell i's aggregates are all
     i + 1."""
     is_channel = torch.tensor([[True, True, True, False, False, False]])
@@ -116,11 +118,11 @@ def two_channel_scan() -> CellBatch:
         cell_cca=torch.zeros(1, cells, CCA_SAMPLES),
         cell_is_channel=is_channel,
         cell_dwell=torch.tensor([[0, 1, 2, 0, 2, 1]]),
-        cell_channel=torch.tensor([[36, 40, 36, 36, 36, 40]]),
+        cell_channel=torch.tensor([[1, 6, 1, 1, 1, 6]]),
         cell_ap_identity=torch.tensor([[0, 0, 0, 0, 0, 9]]),
         cell_mask=torch.ones(1, cells, dtype=torch.bool),
         descriptors=torch.zeros(1, 2, DESCRIPTOR),
-        ap_channel=torch.tensor([[36, 40]]),
+        ap_channel=torch.tensor([[1, 6]]),
         ap_identity=torch.tensor([[0, 9]]),
         ap_mask=torch.ones(1, 2, dtype=torch.bool))
 
@@ -203,11 +205,11 @@ class InvarianceTests(unittest.TestCase):
     def test_a_cells_channel_reaches_its_token_and_no_other(self):
         batch = make_batch(aps=4)
         moved = dataclasses.replace(batch, cell_channel=torch.where(
-            batch.cell_channel == 36, 48, batch.cell_channel))
+            batch.cell_channel == 1, 11, batch.cell_channel))
         model = model_for(JointAPModel)
         with torch.no_grad():
             changed = (model.encode_cells(batch) != model.encode_cells(moved)).any(dim=-1)
-        self.assertTrue(torch.equal(changed, batch.cell_channel == 36))
+        self.assertTrue(torch.equal(changed, batch.cell_channel == 1))
 
     def test_carrier_sense_on_an_ap_cell_never_reaches_the_scores(self):
         batch = make_batch(aps=4)
@@ -223,7 +225,7 @@ class InvarianceTests(unittest.TestCase):
     def test_an_aps_channel_reaches_its_score(self):
         batch = make_batch(aps=4)
         moved = dataclasses.replace(
-            batch, ap_channel=torch.full_like(batch.ap_channel, 48))
+            batch, ap_channel=torch.full_like(batch.ap_channel, 11))
         for model_class in GRID_MODELS:
             with self.subTest(model_class.__name__):
                 model = model_for(model_class)
@@ -231,7 +233,7 @@ class InvarianceTests(unittest.TestCase):
                 # until training gives it one. Setting it here tests the wiring.
                 with torch.no_grad():
                     model.distance_bias.copy_(
-                        torch.tensor([0.0, -1.0, -2.0, -3.0]).repeat(model.heads, 1))
+                        torch.tensor([0.0, -1.0, -2.0]).repeat(model.heads, 1))
                 self.assertFalse(torch.allclose(scores(model, batch), scores(model, moved),
                                                 atol=1e-5))
 
@@ -260,9 +262,9 @@ class JointAgainstTargetTests(unittest.TestCase):
                                        scores(target, rivals_changed)[:, 0], atol=1e-5))
 
     def test_ap_cells_take_their_role_from_the_target(self):
-        cell_channel = torch.tensor([[36, 36, 40, 36]])
+        cell_channel = torch.tensor([[1, 1, 6, 1]])
         cell_ap_identity = torch.tensor([[2, 5, 5, 7]])
-        found = roles(torch.tensor([[36]]), torch.tensor([[2]]), cell_channel,
+        found = roles(torch.tensor([[1]]), torch.tensor([[2]]), cell_channel,
                       cell_ap_identity)
         self.assertEqual(found.tolist(), [[TARGET_AP, CO_CHANNEL_AP, OTHER_AP, CO_CHANNEL_AP]])
 

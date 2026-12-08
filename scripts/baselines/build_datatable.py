@@ -71,7 +71,7 @@ class CachedScan:
     """One scan's frames and descriptors, with the log1p columns undone.
 
     Every rate and fraction divides by the time the radio spent receiving on one
-    channel, as the older builder did: the same for all four, since the sweep
+    channel, as the older builder did: the same for every channel, since the sweep
     gives each the same number of dwells.
     """
 

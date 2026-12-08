@@ -31,7 +31,7 @@ from scripts.tf.layers import LOG_VAR_RANGE, CellBatch
 class BinnedModel(nn.Module):
     """Reads each discovered AP's dwells in time, then compares the APs."""
 
-    def __init__(self, n_aggregates: int, n_dwells: int = 52, width: int = 48,
+    def __init__(self, n_aggregates: int, n_dwells: int, width: int = 48,
                  heads: int = 4, time_layers: int = 2, set_layers: int = 2,
                  dropout: float = 0.1):
         super().__init__()

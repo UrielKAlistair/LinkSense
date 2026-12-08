@@ -9,16 +9,16 @@ import numpy as np
 
 from scripts.tf.cache_dataset import (CCA_SAMPLES, NO_AP, REGIME_PARAMETERS, Cell,
                                          DescriptorTable, Dwell, FrameTable, build_scan)
-from scripts.common.projection import (DWELL_S, MISSING_RSSI_DBM, TYPE_CTRL, TYPE_DATA,
-                                       TYPE_MGMT, dwell_bounds, dwell_of, sweep_rng,
-                                       sweep_schedule)
+from scripts.common.projection import (DWELL_S, MISSING_RSSI_DBM, SCAN_CHANNELS, TYPE_CTRL,
+                                       TYPE_DATA, TYPE_MGMT, dwell_bounds, dwell_of,
+                                       sweep_rng, sweep_schedule)
 from scripts.common.parse_scans import Scan, DiscoveredAP
 
 AP_ONE, AP_TWO, STATION = "00:00:00:00:00:01", "00:00:00:00:00:02", "00:00:00:00:00:09"
 
 
 def frame(start, end, bssid=AP_ONE, ta=STATION, cat=TYPE_DATA, beacon=False,
-          retry=False, length=1000, rssi=-60.0, dur=1000.0, rate=65.0, channel=36):
+          retry=False, length=1000, rssi=-60.0, dur=1000.0, rate=65.0, channel=1):
     return {"tx_start": start, "tx_end": end, "channel": channel, "bssid": bssid,
             "ta": ta, "cat": cat, "beacon": beacon, "retry": retry, "len": length,
             "rssi": rssi, "dur": dur, "rate": rate}
@@ -29,8 +29,8 @@ def frame(start, end, bssid=AP_ONE, ta=STATION, cat=TYPE_DATA, beacon=False,
 def cell(frames, cca=(), ap_mac=None):
     """A cell of a one-dwell scan that listened from 0 to 0.1 s: its channel
     cell, or, given AP_ONE, that AP's cell."""
-    dwell = Dwell(0, 36, 0.0, 0.0, 0.1, list(frames), list(cca))
-    table = FrameTable([dwell], [DiscoveredAP(0, AP_ONE, 36, 12.0, {})])
+    dwell = Dwell(0, 1, 0.0, 0.0, 0.1, list(frames), list(cca))
+    table = FrameTable([dwell], [DiscoveredAP(0, AP_ONE, 1, 12.0, {})])
     return Cell(table, dwell) if ap_mac is None else Cell(table, dwell, 0, ap_mac)
 
 
@@ -108,24 +108,24 @@ class FrameRowTests(unittest.TestCase):
         frames = [frame(0.281, 0.2811, ta=AP_ONE, beacon=True, cat=TYPE_MGMT),
                   frame(0.282, 0.2821, bssid=None, ta=None, cat=TYPE_CTRL),
                   frame(0.283, 0.2831, bssid=AP_TWO)]
-        dwell = Dwell(0, 36, 0.28, 0.28015, 0.39, frames, [])
+        dwell = Dwell(0, 1, 0.28, 0.28015, 0.39, frames, [])
         flags = [(row["from_ap"], row["of_discovered_ap"])
                  for row in FrameTable.frame_features(dwell, {AP_ONE})]
         self.assertEqual(flags, [(1.0, 1.0), (0.0, 0.0), (0.0, 0.0)])
-        table = FrameTable([dwell], [DiscoveredAP(0, AP_ONE, 36, 12.0, {})])
+        table = FrameTable([dwell], [DiscoveredAP(0, AP_ONE, 1, 12.0, {})])
         self.assertEqual(table.categories.tolist(), [TYPE_MGMT, TYPE_CTRL, TYPE_DATA])
 
     def test_the_gap_is_idle_time_since_the_last_transmission_ended(self):
         aggregate = [frame(0.281, 0.286), frame(0.281, 0.286)]
         ack = frame(0.286016, 0.28605, bssid=None, ta=None, cat=TYPE_CTRL)
-        rows = FrameTable.frame_features(Dwell(0, 36, 0.28, 0.28015, 0.39, aggregate + [ack], []), set())
+        rows = FrameTable.frame_features(Dwell(0, 1, 0.28, 0.28015, 0.39, aggregate + [ack], []), set())
         # the second subframe shares the first's transmission, and the ACK
         # follows it after a 16 us SIFS, not 5 ms after it started
         self.assertEqual(rows[1]["gap_log1p"], 0.0)
         self.assertAlmostEqual(rows[2]["gap_log1p"], float(np.log1p(16.0)), places=3)
 
     def test_the_first_gap_runs_from_the_moment_the_radio_finished_retuning(self):
-        dwell = Dwell(0, 36, 0.28, 0.28015, 0.39, [frame(0.28115, 0.2812)], [])
+        dwell = Dwell(0, 1, 0.28, 0.28015, 0.39, [frame(0.28115, 0.2812)], [])
         first = FrameTable.frame_features(dwell, set())[0]
         self.assertAlmostEqual(first["gap_log1p"], float(np.log1p(1000.0)), places=3)
         self.assertAlmostEqual(first["offset_in_dwell"], 0.00115 / DWELL_S, places=5)
@@ -133,7 +133,7 @@ class FrameRowTests(unittest.TestCase):
 
 class DescriptorTests(unittest.TestCase):
     def test_levels_come_from_beacons_not_from_the_stations_of_the_bss(self):
-        ap = DiscoveredAP(0, AP_ONE, 36, 12.0, {})
+        ap = DiscoveredAP(0, AP_ONE, 1, 12.0, {})
         frames = ([frame(0.3, 0.31, ta=AP_ONE, beacon=True, cat=TYPE_MGMT, rssi=-50.0),
                    frame(0.4, 0.41, ta=AP_ONE, beacon=True, cat=TYPE_MGMT, rssi=-52.0)]
                   + [frame(0.5 + i / 100, 0.51 + i / 100, rssi=-80.0) for i in range(10)])
@@ -144,7 +144,7 @@ class DescriptorTests(unittest.TestCase):
         self.assertAlmostEqual(row["bss_transmitters_log1p"], float(np.log1p(1)))
 
     def test_one_beacon_gives_a_level_and_no_spread(self):
-        ap = DiscoveredAP(0, AP_ONE, 36, 12.0, {})
+        ap = DiscoveredAP(0, AP_ONE, 1, 12.0, {})
         beacon = frame(0.3, 0.31, ta=AP_ONE, beacon=True, cat=TYPE_MGMT, rssi=-50.0)
         row = DescriptorTable.ap_descriptor(ap, [beacon], 1.428, cochannel=0,
                                             n_discovered_aps=2)
@@ -179,7 +179,7 @@ class BuildScanTests(unittest.TestCase):
         for mac, channel in channels.items():
             dwell = schedule.index(channel)
             start = (sweep_start_ms + dwell * 110.0) / 1000.0 + 0.001
-            freq = 5000 + 5 * channel
+            freq = 2407 + 5 * channel
             lines.append(f"{start},{start + 0.0002},{freq},{mac},{mac},"
                          f"{TYPE_MGMT},1,0,200,-55,200,24")
             lines.append(f"{start + 0.01},{start + 0.0105},{freq},{mac},{STATION},"
@@ -190,7 +190,7 @@ class BuildScanTests(unittest.TestCase):
         for channel in set(channels.values()):
             for millisecond in range(6000):
                 busy.append(f"{millisecond / 1000},{(millisecond + 1) / 1000},{channel},"
-                            f"{5000 + 5 * channel},0.25")
+                            f"{2407 + 5 * channel},0.25")
         runs[0].joinpath("chanbusy.csv").write_text("\n".join(busy) + "\n")
         return Scan(scan_id, scan_id.split("__")[0], runs[0], (runs[1],))
 
@@ -205,8 +205,9 @@ class BuildScanTests(unittest.TestCase):
             self.assertEqual(row["n_discovered_aps"], 2)
             cached = np.load(out / "t00000__c00.npz", allow_pickle=False)
             dwells = len(cached["dwell_channel"])
-            self.assertEqual(row["n_cells"], dwells + 13 * 2)
-            self.assertEqual(len(cached["cell_is_channel"]), dwells + 13 * 2)
+            passes = dwells // len(SCAN_CHANNELS)
+            self.assertEqual(row["n_cells"], dwells + passes * 2)
+            self.assertEqual(len(cached["cell_is_channel"]), dwells + passes * 2)
 
             is_channel = cached["cell_is_channel"]
             dwell, ap = cached["cell_dwell"], cached["cell_ap"]
@@ -223,15 +224,16 @@ class BuildScanTests(unittest.TestCase):
                            for m in frames_of(dwell[i], NO_AP))
             self.assertEqual(owned, list(range(len(cached["frames"]))))
             # each AP heard its beacon and one station frame in a single dwell,
-            # so exactly one of its 13 cells holds frames, and it holds both
+            # so exactly one of its cells, one per pass, holds frames, and it
+            # holds both
             for number in range(2):
                 mine = np.flatnonzero(~is_channel & (ap == number))
-                self.assertEqual(len(mine), 13)
+                self.assertEqual(len(mine), passes)
                 held = [len(frames_of(dwell[i], number)) for i in mine]
-                self.assertEqual(sorted(held), [0] * 12 + [2])
+                self.assertEqual(sorted(held), [0] * (passes - 1) + [2])
                 frames_log1p = row["feature_names"][1].index("frames_log1p")
                 heard = cached["cell_aggregates"][mine, frames_log1p] > 0
-                self.assertEqual(sorted(heard.tolist()), [False] * 12 + [True])
+                self.assertEqual(sorted(heard.tolist()), [False] * (passes - 1) + [True])
 
             self.assertEqual(cached["cca_samples"].shape, (dwells, CCA_SAMPLES))
             self.assertEqual(sorted(cached["labels"].tolist()), [10.0, 11.0])

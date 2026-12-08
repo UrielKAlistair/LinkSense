@@ -25,14 +25,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from scripts.common.projection import DWELL_MS
+from scripts.common.projection import DWELL_MS, SCAN_CHANNELS
 from scripts.tf.cache_dataset import N_CATEGORIES
 
-# Channels 36, 40, 44 and 48 sit four apart, one 20 MHz step each: a channel's
-# index is its step from 36, and the distance between two falls in 0..3.
-FIRST_CHANNEL = 36
-CHANNEL_STEP = 4
-N_CHANNELS = 4
+# The scan channels sit evenly apart, 1, 6 and 11 five channel numbers (25 MHz)
+# apart: a channel's index is its step from the first, and the distance between
+# two falls in 0..2.
+FIRST_CHANNEL = SCAN_CHANNELS[0]
+CHANNEL_STEP = SCAN_CHANNELS[1] - SCAN_CHANNELS[0]
+N_CHANNELS = len(SCAN_CHANNELS)
 MAX_CHANNEL_DISTANCE = N_CHANNELS - 1
 
 # The predicted log variance is clamped to this range, which keeps exp(-log_var)
@@ -80,7 +81,7 @@ class CellBatch:
     cell_aggregates    (G, C, K)  over every frame of the cell, not only the M
     cell_cca           (G, C, S)  carrier sense, zero on AP cells
     cell_is_channel    (G, C)     a channel cell, else an AP cell
-    cell_dwell         (G, C)     which of the 52 dwells
+    cell_dwell         (G, C)     which dwell of the sweep
     cell_channel       (G, C)     the channel the radio was tuned to
     cell_ap_identity   (G, C)     identity of the AP an AP cell belongs to, else 0
     cell_mask          (G, C)     which cells are real
@@ -372,7 +373,7 @@ class NativeGridReader(nn.ModuleList):
 def channel_distance_bias(table: torch.Tensor, asking_channel: torch.Tensor,
                           read_channel: torch.Tensor) -> torch.Tensor:
     """Each head's learned number for how far each read token's channel lies
-    from each asking token's, in 20 MHz steps: (B, heads, Q, C) from a
+    from each asking token's, in steps between scan channels: (B, heads, Q, C) from a
     (heads, MAX_CHANNEL_DISTANCE + 1) table, (B, Q) asking channels and (B, C)
     read ones."""
     distance = asking_channel[:, :, None] - read_channel[:, None, :]

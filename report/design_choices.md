@@ -278,9 +278,25 @@ the v1 simulator, which was tuned to make AP selection non-trivial; these descri
 - **Regimes are sampled, not tuned:** every nuisance parameter is a per-topology
   draw recorded in `metadata.json`. A regressor is judged on coverage of the
   regime space, so no single value has to be defended; the ranges do.
-- **Path loss:** TGax residential model at 5 GHz (IEEE 802.11-14/0980r16), with
-  5 dB per wall and 5 dB iid shadowing per link. It replaces a log-distance
-  exponent of 3 that had no source.
+- **Path loss:** TGax residential model at 2.4 GHz (IEEE 802.11-14/0980r16),
+  40.05 dB at 1 m with no frequency term, since TGax evaluates every channel of
+  the band at 2.4 GHz; 5 dB per wall and 5 dB iid shadowing per link. It
+  replaces a log-distance exponent of 3 that had no source.
+- **Band:** 2.4 GHz, channels 1, 6 and 11 at 20 MHz, one drawn per AP, as in
+  TGax scenario 1. The v2 corpus (`data/runs_v2`) is 5 GHz, channels 36 to 48;
+  the tag `v2-5ghz` reproduces it. The candidate's
+  radios park on 5 GHz channel 149 when they must hear nothing, because no
+  2.4 GHz channel is quiet in ns-3: it delivers a transmission to every radio
+  whose channel meets the transmit band widened by 20 MHz each side, which
+  from 1, 6 and 11 spans the band, and each delivery draws fading. The
+  scanners switch off when the window ends instead: retuned to 5 GHz, one
+  could be handed a 2.4 GHz frame already in flight. At 2.4 GHz beacons and
+  other management frames go out as DSSS at 1 Mbit/s, ns-3's default mode in
+  the band, as on many 2.4 GHz APs, which keep the 802.11b basic rate for
+  beacons; a frame's airtime and rate features therefore mean something else
+  than on the 5 GHz corpus. A shortcut: Minstrel-HT builds its airtime tables
+  once, for the band a radio starts on, so the candidate's omit the 6 us
+  signal extension of 2.4 GHz.
 - **Floor:** two rows of 10 m rooms, as in the TGax residential scenario; 2 to 6
   columns. The upper bound is a choice, made to bound run time.
 - **AP placement:** distinct rooms at random, uniform inside the room (TGax
@@ -302,7 +318,9 @@ the v1 simulator, which was tuned to make AP selection non-trivial; these descri
   behind the AP are not modelled; this is a shortcut.
 - **Target AP:** drawn among APs whose mean power at the candidate is at least
   -88 dBm, 6 dB under preamble detection (a choice). One label per scan buys more
-  distinct observations per simulated second than one label per AP.
+  distinct observations per simulated second than one label per AP. The floor
+  tests the AP's power at the candidate, 5 dB above the candidate's at the AP;
+  which direction it should test is open.
 - **Matched and replicated topologies:** one topology in ten is simulated once
   per AP, to score selection as a secondary metric; another one in ten repeats the
   drawn AP under 5 futures, which measures the label's spread given the
@@ -310,8 +328,12 @@ the v1 simulator, which was tuned to make AP selection non-trivial; these descri
 - **Extra labels:** per-second delivered bytes, transmit time, mean PHY rate,
   data frames sent and acknowledged, association delay. Delay and loss were not
   recorded: for a saturated UDP sender they are functions of throughput.
-- **Transmit power:** 16 dBm set explicitly (ns-3's default is 16.02), so the
-  association model and the channel use one number.
+- **Transmit power:** the TGax common parameters: 20 dBm at APs and 15 dBm at
+  stations, which TGax gives per antenna, on the one antenna every device here
+  has; antenna gain 0 dBi at APs and -2 dBi at stations, applied on
+  transmit and on receive; the candidate and its listening radios are
+  stations. The candidate's mean power from each AP, which draws the target
+  AP, uses the same numbers, so the association model and the channel agree.
 - **Noise floor with sessions redrawn (`redrawSessions`):** `futureSeed` alone keeps
   every session and pause that was in force at the join, so its replicates share
   how long the traffic heard during the observation goes on. The observation
