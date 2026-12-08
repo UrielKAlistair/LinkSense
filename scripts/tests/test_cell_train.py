@@ -9,7 +9,7 @@ import torch
 from scripts.tf.cache_dataset import NO_AP
 from scripts.tf.train import CachedScan, Scale, gaussian_nll, make_batch, subsample
 
-ARGS = argparse.Namespace(frame_cap=4, identities=16, device="cpu")
+ARGS = argparse.Namespace(frame_cap=4, identities=16, device="cpu", scramble_time=False)
 
 
 def scan(seed=0) -> CachedScan:
