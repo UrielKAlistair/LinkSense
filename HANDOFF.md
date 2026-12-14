@@ -109,18 +109,16 @@ All measured on the laptop, one seed unless stated; files under `results/v2/`.
 1. Copy the v2 corpus to PARAM Rudra, rebuild the simulator there and pilot
    about 10 topologies to see whether it reproduces the laptop runs. A failed
    reproduction is acceptable ("it's just more data"); the pilot is not.
-2. Pin the current test and validation topology IDs in a file: new topologies
-   would otherwise reshuffle `splits.py`. Extend the corpus to 15,000 labelled
+2. Pin the current test and validation topology IDs: new topologies would
+   otherwise reshuffle `splits.py`. The IDs are in `splits/test_v2.txt` and
+   `splits/validation_v2.txt`; the training code does not read them yet. Extend the corpus to 15,000 labelled
    APs in total (about 1,330 more topologies, estimated); new topologies go to
    training only.
-3. A separate noise-floor job: the same topologies under several futures
-   (recommended: the test topologies × 4 extra futures; the size is not yet
-   confirmed by the user). This needs code work first: `run_sweep.py --futures`
-   replicates only topologies with index % 10 == 1, and sets `redrawSessions`
-   only when `sessionShape` > 0, so exponential sessions are never redrawn,
-   against what `design_choices.md` says the floor replicates do; and
-   `scratch_v2/redraw_floor.py` crashes and names an old binary. Raise the
-   redraw question with the user before running.
+3. A separate noise-floor job with sessions redrawn:
+   `run_sweep.py --replicate splits/test_v2.txt --out-dir data/floor_v2`, which
+   runs every scan of the 203 test topologies as its `__draw` plus 4 futures
+   (1,015 scans, 5,075 runs). The smoke test on t00007 reproduced the corpus's
+   `__draw` run exactly on the laptop.
 4. Retrain every model on the bigger training set and the same test set:
    ridge, forest, hist_gbr, tuned GBDT, TabPFN, TabICL, the encoder,
    Llama-3.2-1B and **Llama-2-7B** (NetLLM's backbone; approved). Save per-AP

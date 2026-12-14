@@ -16,9 +16,10 @@ PROCESS
   1. Draw each topology's regime and each scan's seeds.
   2. Simulate every scan's __draw run, which records the observation.
   3. In matched topologies, simulate the scan once per remaining AP.
-  4. With --futures, in replicated topologies, simulate the scan's drawn AP
-     under further futures, to measure the label's spread given the
-     observation.
+  4. With --replicate, simulate only the listed topologies, and each scan's
+     drawn AP under further futures with the sessions redrawn at the join, to
+     measure the label's spread given the observation (its noise floor). The
+     matched runs are skipped then.
 
 Runs whose metadata.json exists are skipped, so an interrupted sweep resumes.
 
@@ -26,6 +27,10 @@ Run:
   .venv/bin/python3 scripts/simulate/run_sweep.py \
       --binary ~/workspace/ns-3.45/build/scratch/ns3.45-my-wifi-2g4 \
       --out-dir data/runs_v2 --n-topologies 1000 --workers 14
+  .venv/bin/python3 scripts/simulate/run_sweep.py \
+      --binary ~/workspace/ns-3.45/build/scratch/ns3.45-my-wifi-2g4 \
+      --out-dir data/floor_v2 --n-topologies 1000 --workers 14 \
+      --replicate splits/test_v2.txt
 """
 
 from __future__ import annotations
@@ -55,8 +60,9 @@ LOAD_MEDIAN_MBPS = (0.3, 10.0)   # * per station, while in a session
 DOWNLINK_FRACTION = (0.0, 1.0)
 
 SCANS_PER_TOPOLOGY = 5
-# One topology in MATCHED_EVERY is simulated once per AP, and with --futures
-# the next one under FUTURES_PER_REPLICATED_SCAN futures.
+# One topology in MATCHED_EVERY is simulated once per AP. A replicated scan's
+# drawn AP runs under FUTURES_PER_REPLICATED_SCAN futures, the __draw run's own
+# among them.
 MATCHED_EVERY = 10
 FUTURES_PER_REPLICATED_SCAN = 5
 
@@ -65,7 +71,7 @@ def main():
     args = parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     scans = plan_scans(args)
-    print(f"{args.n_topologies} topologies -> {len(scans)} scans, "
+    print(f"{len(scans) // SCANS_PER_TOPOLOGY} topologies -> {len(scans)} scans, "
           f"{args.workers} at a time, writing to {args.out_dir}", flush=True)
 
     started, n_runs, n_failed = time.time(), 0, 0
@@ -91,8 +97,9 @@ def parse_args():
     parser.add_argument("--session-shape", type=float, default=0.0,
                         help="Pareto shape of session and pause lengths; "
                              "0 keeps them exponential")
-    parser.add_argument("--futures", action="store_true",
-                        help="also simulate replicated topologies under further futures")
+    parser.add_argument("--replicate", type=Path,
+                        help="file of topology ids, one per line: simulate only these, "
+                             "each drawn AP also under further futures")
     parser.add_argument("--station-airtime", action="store_true",
                         help="record every AP's and station's airtime, MPDUs and "
                              "queue occupancy in metadata.json")
@@ -122,8 +129,11 @@ class Scan:
 
 
 def plan_scans(args) -> list[Scan]:
+    replicated = read_topology_indices(args.replicate) if args.replicate else None
     scans = []
     for index in range(args.n_topologies):
+        if replicated is not None and index not in replicated:
+            continue
         rng = random.Random(f"topology:{args.sweep_seed}:{index}")
         topology = sample_topology(rng)
         for candidate in range(SCANS_PER_TOPOLOGY):
@@ -133,9 +143,14 @@ def plan_scans(args) -> list[Scan]:
                            "sessionShape": args.session_shape,
                            "candidateSeed": rng.randrange(1, 2**31 - 1),
                            "rngSeed": rng.randrange(1, 2**31 - 1)},
-                is_matched=index % MATCHED_EVERY == 0,
-                is_replicated=args.futures and index % MATCHED_EVERY == 1))
+                is_matched=replicated is None and index % MATCHED_EVERY == 0,
+                is_replicated=replicated is not None))
     return scans
+
+
+def read_topology_indices(path: Path) -> set[int]:
+    """The topology numbers in a file of ids such as t00007."""
+    return {int(topology_id.removeprefix("t")) for topology_id in path.read_text().split()}
 
 
 def sample_topology(rng: random.Random) -> dict:
@@ -178,11 +193,10 @@ def simulate_scan(args, scan: Scan) -> tuple[int, int]:
         extras = [(f"{scan.tag}__ap{ap}", {"targetAP": ap})
                   for ap in range(scan.arguments["nAPs"]) if ap != target]
     elif scan.is_replicated:
-        # Under heavy-tailed sessions a future also redraws, given its age,
-        # how long each period in force at the join goes on.
-        is_redrawn = int(scan.arguments["sessionShape"] > 0)
+        # A future also redraws how long each session or pause in force at the
+        # join goes on, which the observation cannot tell.
         extras = [(f"{scan.tag}__f{future}", {"targetAP": target, "futureSeed": future,
-                                              "redrawSessions": is_redrawn})
+                                              "redrawSessions": 1})
                   for future in range(2, FUTURES_PER_REPLICATED_SCAN + 1)]
     outcomes = [simulate(args, tag, scan.arguments, {**extra, "captureObs": 0})
                 for tag, extra in extras]

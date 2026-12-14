@@ -331,11 +331,13 @@ the v1 simulator, which was tuned to make AP selection non-trivial; these descri
   distinct observations per simulated second than one label per AP. The floor
   tests the AP's power at the candidate, 5 dB above the candidate's at the AP;
   we test this direction because a client judges an AP by the beacons it hears.
-- **Matched and replicated topologies:** one topology in ten is simulated once
-  per AP, to score selection as a secondary metric. With `--futures`, another one
-  in ten repeats the drawn AP under 5 futures, which measures the label's spread
-  given the observation; the corpus (`data/runs_v2`) ran without it. Both
-  fractions are choices.
+- **Matched topologies:** one topology in ten is simulated once per AP, to score
+  selection as a secondary metric. The fraction is a choice.
+- **Noise-floor replicates (`--replicate`):** a separate sweep repeats the drawn AP
+  of every scan in the pinned test topologies under 5 futures, the `__draw` run
+  among them, so the floor is measured on the same topologies the models are
+  scored on. The test set rather than a sample of all topologies, and 5 futures,
+  are choices.
 - **Extra labels:** per-second delivered bytes, transmit time, mean PHY rate,
   data frames sent and acknowledged, association delay. Delay and loss were not
   recorded: for a saturated UDP sender they are functions of throughput.
@@ -371,8 +373,8 @@ the v1 simulator, which was tuned to make AP selection non-trivial; these descri
   every session and pause that was in force at the join, so its replicates share
   how long the traffic heard during the observation goes on. The observation
   cannot tell that length, since session and pause lengths are exponential, so
-  the replicates that measure the floor redraw them at the join. The corpus runs
-  (`__draw`, `__ap`, `__f`) do not use the flag and are unchanged.
+  the replicates that measure the floor redraw them at the join. Every `__f` run
+  sets the flag; the `__draw` and `__ap` runs do not.
 - **Time-scrambled control (`tf/train.py --scramble-time`):** the frame model is
   trained and scored on scans whose frame offsets, pass order and carrier-sense
   sample order are drawn at random, which leaves each dwell's frames and
@@ -387,6 +389,11 @@ the v1 simulator, which was tuned to make AP selection non-trivial; these descri
   only that split is reported. Five-fold means are not reported for v2: the
   LLM backbones cannot afford them, and every model must face the same test
   set. Decided 2026-12-14.
+- **Pinned split:** the deal in `common/splits.py` depends on which topologies
+  are present, so growing the corpus would move topologies between parts. The
+  fold-0 test and validation topologies of the 1,000-topology corpus are
+  therefore written out in `splits/test_v2.txt` and `splits/validation_v2.txt`
+  (203 each), and fixed before the corpus grows.
 - **MAE is the yardstick:** it scores every comparison and picks each model's
   epoch and hyperparameters on validation; it is not the training loss.
 - **Gaps between models** get intervals from a paired bootstrap over test
