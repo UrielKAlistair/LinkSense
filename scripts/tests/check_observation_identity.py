@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Check that every run of a scan hears the same thing before the candidate joins.
+"""Check that a noise-floor future hears the same thing as its scan before the
+candidate joins.
 
 A scan is one deployment and one candidate position. This draws scans with
 run_sweep.py's sampler and, for each:
 
-  1. runs every target AP, and the first AP again under another futureSeed,
-     with the observation recorded, and requires observation.csv and
-     chanbusy.csv to be byte-identical across them and to hold at least one
-     frame;
-  2. reruns the last target AP without recording, and requires its
-     metadata.json to be byte-identical to the recorded run's.
+  1. runs the scan as the sweep's __draw run does, and again as a future
+     (another futureSeed, sessions redrawn at the join), both with the
+     observation recorded, and requires observation.csv and chanbusy.csv to be
+     byte-identical across them and to hold at least one frame;
+  2. reruns the future without recording, as the sweep runs it, and requires
+     its metadata.json to be byte-identical to the recorded future's.
 
 Prints one line per scan and exits non-zero if any scan fails.
 
@@ -78,16 +79,15 @@ def main() -> int:
 
     try:
         scans = plan_scans(args.n_scans, args.seed)
+        future = {"targetAP": 0, "futureSeed": 2, "redrawSessions": 1}
         jobs = []
         for index, scan in enumerate(scans):
-            last_ap = scan["nAPs"] - 1
-            for target_ap in range(scan["nAPs"]):
-                jobs.append((recorded_dir, f"s{index:02d}__ap{target_ap}",
-                             {**scan, "targetAP": target_ap, "captureObs": 1}))
+            jobs.append((recorded_dir, f"s{index:02d}__draw",
+                         {**scan, "targetAP": -1, "captureObs": 1}))
             jobs.append((recorded_dir, f"s{index:02d}__future",
-                         {**scan, "targetAP": 0, "futureSeed": 2, "captureObs": 1}))
-            jobs.append((unrecorded_dir, f"s{index:02d}__ap{last_ap}",
-                         {**scan, "targetAP": last_ap, "captureObs": 0}))
+                         {**scan, **future, "captureObs": 1}))
+            jobs.append((unrecorded_dir, f"s{index:02d}__future",
+                         {**scan, **future, "captureObs": 0}))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
             for future in [pool.submit(simulate, args.binary, *job) for job in jobs]:
@@ -95,13 +95,12 @@ def main() -> int:
 
         all_passed = True
         for index, scan in enumerate(scans):
-            runs = [recorded_dir / f"s{index:02d}__ap{ap}" for ap in range(scan["nAPs"])]
-            recordings = runs + [recorded_dir / f"s{index:02d}__future"]
-            n_frames = len((runs[0] / "observation.csv").read_text().splitlines()) - 1
+            recordings = [recorded_dir / f"s{index:02d}__{kind}" for kind in ("draw", "future")]
+            n_frames = len((recordings[0] / "observation.csv").read_text().splitlines()) - 1
             observation_same = identical([run / "observation.csv" for run in recordings])
             busy_same = identical([run / "chanbusy.csv" for run in recordings])
-            metadata_same = identical([runs[-1] / "metadata.json",
-                                       unrecorded_dir / runs[-1].name / "metadata.json"])
+            metadata_same = identical([recordings[1] / "metadata.json",
+                                       unrecorded_dir / recordings[1].name / "metadata.json"])
             passed = n_frames > 0 and observation_same and busy_same and metadata_same
             all_passed = all_passed and passed
             print(f"[{'PASS' if passed else 'FAIL'}] scan {index}: "

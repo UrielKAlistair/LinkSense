@@ -63,7 +63,9 @@ not track. Where something was not recorded at the time, the entry says so.
   directory since renamed `data/runs_v2`):
   `.venv/bin/python3 scripts/simulate/run_sweep.py --binary ~/workspace/ns-3.45/build/scratch/ns3.45-my-wifi-2g4 --out-dir data/runs_v2 --n-topologies 1000 --workers 14`
 - Expected: 6,790 runs, 0 failures; 5,000 scans, of which 4,858 keep their joined
-  AP after projection; 6,444 labelled APs; 19,773 discovered APs.
+  AP after projection; 6,444 labelled APs; 19,773 discovered APs. On 15 Dec 2026
+  the 1,790 matched replays (`__ap` runs) were deleted, leaving the 5,000 `__draw`
+  runs and 4,858 labelled APs; the feature table below predates that.
 - Feature table: `data/aggregate_v2.csv`, sha256
   `70f1db1ea02e23c19fec95cc419510e3f9bd097542085c7f63785acdb14d9a3d`.
 - Model results: `results/v2/`, produced 9–14 Dec 2026 by the training and

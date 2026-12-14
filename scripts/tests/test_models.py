@@ -7,8 +7,7 @@ import numpy as np
 import pandas as pd
 
 from scripts.common.splits import N_FOLDS, split_by_topology, split_rows_by_topology
-from scripts.common.evaluate import selection_metrics
-from scripts.baselines.train import fit_rssi_busy_k, heuristic_predictions
+from scripts.common.evaluate import regression_metrics
 from scripts.baselines.train import choose_by_validation_error, subset_topologies
 
 
@@ -100,58 +99,9 @@ class EvaluationTests(unittest.TestCase):
             [("one_of_three", one_of_three), ("two_of_three", two_of_three)], frame)
         self.assertEqual(selected, "two_of_three")
 
-    def test_equal_scores_use_order_invariant_expected_tie_break(self):
-        frame = pd.DataFrame({
-            "scan_id": ["g", "g"],
-            "label_throughput_mbps": [10.0, 0.0],
-        })
-        metrics = selection_metrics(frame, np.array([1.0, 1.0]))
-        shuffled = selection_metrics(frame.iloc[::-1], np.array([1.0, 1.0]))
-        self.assertAlmostEqual(metrics["mean_regret_mbps"], 5.0)
-        self.assertEqual(metrics, shuffled)
-
-    def test_busy_baselines_prefer_cca_over_decoded_airtime(self):
-        frame = pd.DataFrame({
-            "scan_id": ["g", "g"],
-            "ap_index": [0, 1],
-            "label_throughput_mbps": [1.0, 2.0],
-            "feat_ap_rssi_mean": [-60.0, -60.0],
-            "feat_chan_busy_frac": [0.1, 0.9],
-            "feat_chan_cca_busy_frac": [0.8, 0.2],
-        })
-        predictions = heuristic_predictions(frame, fit_frame=frame)
-        self.assertGreater(predictions["least_busy_channel"][1],
-                           predictions["least_busy_channel"][0])
-        self.assertGreater(predictions["rssi_minus_busy"][1],
-                           predictions["rssi_minus_busy"][0])
-
     def test_nonfinite_predictions_are_rejected(self):
-        frame = pd.DataFrame({
-            "scan_id": ["a", "a"],
-            "label_throughput_mbps": [1.0, 0.0],
-        })
         with self.assertRaisesRegex(ValueError, "NaN or infinite"):
-            selection_metrics(frame, np.array([0.0, np.nan]))
-
-    def test_random_metrics_are_exact_and_row_order_invariant(self):
-        frame = pd.DataFrame({
-            "scan_id": ["a", "a", "b", "b", "b"],
-            "ap_index": [0, 1, 0, 1, 2],
-            "label_throughput_mbps": [10.0, 0.0, 9.0, 6.0, 0.0],
-        })
-        flat = heuristic_predictions(frame, frame)["random"]
-        metrics = selection_metrics(frame, flat)
-        # a flat score ties every AP, so regret is the mean over the set
-        self.assertAlmostEqual(metrics["mean_regret_mbps"], (5.0 + 4.0) / 2)
-        shuffled = frame.sample(frac=1.0, random_state=2)
-        self.assertEqual(metrics, selection_metrics(
-            shuffled, heuristic_predictions(shuffled, shuffled)["random"]))
-
-        original = dict(zip(zip(frame.scan_id, frame.ap_index),
-                            heuristic_predictions(frame, frame)["random"]))
-        reordered = dict(zip(zip(shuffled.scan_id, shuffled.ap_index),
-                             heuristic_predictions(shuffled, shuffled)["random"]))
-        self.assertEqual(original, reordered)
+            regression_metrics(np.array([1.0, 0.0]), np.array([0.0, np.nan]))
 
 
 class CorpusSplitTests(unittest.TestCase):
@@ -247,54 +197,6 @@ class CorpusSplitTests(unittest.TestCase):
         topology_ids, configured = self._ids()
         for part in split_rows_by_topology(topology_ids, configured, test_fold=2):
             self.assertEqual(set(configured[part].tolist()), {2, 4})
-
-
-class SpearmanTests(unittest.TestCase):
-    def test_a_model_that_orders_nothing_scores_zero_rather_than_being_excluded(self):
-        frame = pd.DataFrame({
-            "scan_id": ["a", "a", "b", "b"],
-            "label_throughput_mbps": [10.0, 0.0, 10.0, 0.0],
-        })
-        # perfect on set "a", completely undecided on set "b"
-        metrics = selection_metrics(frame, np.array([1.0, 0.0, 5.0, 5.0]))
-        self.assertAlmostEqual(metrics["mean_spearman"], 0.5)
-
-    def test_a_scan_with_nothing_to_order_is_left_out_of_the_average(self):
-        frame = pd.DataFrame({
-            "scan_id": ["a", "a", "b", "b"],
-            "label_throughput_mbps": [10.0, 0.0, 7.0, 7.0],
-        })
-        # set "b" has identical labels, so there is no ordering to get right
-        metrics = selection_metrics(frame, np.array([1.0, 0.0, 1.0, 0.0]))
-        self.assertAlmostEqual(metrics["mean_spearman"], 1.0)
-
-
-class BusyHeuristicFitTests(unittest.TestCase):
-    @staticmethod
-    def _frame():
-        # signal is identical everywhere, so only occupancy can decide
-        return pd.DataFrame({
-            "scan_id": ["a", "a", "b", "b"],
-            "ap_index": [0, 1, 0, 1],
-            "label_throughput_mbps": [1.0, 9.0, 8.0, 2.0],
-            "feat_ap_rssi_mean": [-60.0, -60.0, -60.0, -60.0],
-            "feat_chan_cca_busy_frac": [0.9, 0.1, 0.1, 0.9],
-        })
-
-    def test_fitted_k_beats_ignoring_occupancy(self):
-        frame = self._frame()
-        k = fit_rssi_busy_k(frame, "feat_chan_cca_busy_frac")
-        self.assertGreater(k, 0.0)
-        scores = frame.feat_ap_rssi_mean - k * frame.feat_chan_cca_busy_frac
-        self.assertAlmostEqual(
-            selection_metrics(frame, scores.to_numpy())["mean_regret_mbps"], 0.0)
-
-    def test_an_unusable_fit_frame_raises_instead_of_defaulting(self):
-        with self.assertRaisesRegex(ValueError, "empty frame"):
-            fit_rssi_busy_k(self._frame().iloc[:0], "feat_chan_cca_busy_frac")
-        with self.assertRaisesRegex(ValueError, "missing"):
-            fit_rssi_busy_k(self._frame().drop(columns=["feat_ap_rssi_mean"]),
-                            "feat_chan_cca_busy_frac")
 
 
 if __name__ == "__main__":

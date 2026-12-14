@@ -8,19 +8,15 @@ arriving in them. The output is one directory per run, named at three levels:
     t00007__c01         a scan: one client standing somewhere in it
     t00007__c01__draw   the scan's observation, the client then joining an AP
                         the simulator draws among those it can hear
-    t00007__c01__ap2    the same scan, the client joining AP 2 instead
     t00007__c01__f3     the same scan and AP as __draw, with different
                         background traffic after the join
 
 PROCESS
   1. Draw each topology's regime and each scan's seeds.
   2. Simulate every scan's __draw run, which records the observation.
-  3. In matched topologies, simulate the scan once per remaining AP the
-     client heard, that is, whose beacon its sweep decoded.
-  4. With --replicate, simulate only the listed topologies, and each scan's
+  3. With --replicate, simulate only the listed topologies, and each scan's
      drawn AP under further futures with the sessions redrawn at the join, to
-     measure the label's spread given the observation (its noise floor). The
-     matched runs are skipped then.
+     measure the label's spread given the observation (its noise floor).
 
 Runs whose metadata.json exists are skipped, so an interrupted sweep resumes.
 
@@ -47,10 +43,6 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
-
-from scripts.common.parse_scans import beacon_channels  # noqa: E402
-from scripts.common.projection import project  # noqa: E402
 
 # The floor has two rows of rooms, so a topology of n_cols columns has
 # 2 * n_cols rooms, and at most one AP per room.
@@ -66,10 +58,8 @@ LOAD_MEDIAN_MBPS = (0.3, 10.0)   # * per station, while in a session
 DOWNLINK_FRACTION = (0.0, 1.0)
 
 SCANS_PER_TOPOLOGY = 5
-# One topology in MATCHED_EVERY is simulated once per AP. A replicated scan's
-# drawn AP runs under FUTURES_PER_REPLICATED_SCAN futures, the __draw run's own
-# among them.
-MATCHED_EVERY = 10
+# A replicated scan's drawn AP runs under FUTURES_PER_REPLICATED_SCAN futures,
+# the __draw run's own among them.
 FUTURES_PER_REPLICATED_SCAN = 5
 
 
@@ -128,7 +118,6 @@ class Scan:
 
     tag: str
     arguments: dict
-    is_matched: bool
     is_replicated: bool
 
 
@@ -147,7 +136,6 @@ def plan_scans(args) -> list[Scan]:
                            "sessionShape": args.session_shape,
                            "candidateSeed": rng.randrange(1, 2**31 - 1),
                            "rngSeed": rng.randrange(1, 2**31 - 1)},
-                is_matched=replicated is None and index % MATCHED_EVERY == 0,
                 is_replicated=replicated is not None))
     return scans
 
@@ -177,11 +165,10 @@ def sample_topology(rng: random.Random) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 2-4. The runs of one scan
+# 2-3. The runs of one scan
 #
 # The __draw run comes first because the simulator picks its target AP, and
-# the other runs are defined by it: the matched runs cover the APs it did not
-# pick but heard, the replicated runs repeat the one it did.
+# the replicated runs repeat the one it picked.
 # ---------------------------------------------------------------------------
 
 def simulate_scan(args, scan: Scan) -> tuple[int, int]:
@@ -191,27 +178,18 @@ def simulate_scan(args, scan: Scan) -> tuple[int, int]:
     if drawn is None:
         return 1, 1
 
+    if not scan.is_replicated:
+        return 1, 0
+
+    # A future also redraws how long each session or pause in force at the
+    # join goes on, which the observation cannot tell.
     target = drawn["candidate"]["target_ap"]
-    extras = []
-    if scan.is_matched:
-        extras = [(f"{scan.tag}__ap{ap}", {"targetAP": ap})
-                  for ap in heard_aps(args, scan, drawn) if ap != target]
-    elif scan.is_replicated:
-        # A future also redraws how long each session or pause in force at the
-        # join goes on, which the observation cannot tell.
-        extras = [(f"{scan.tag}__f{future}", {"targetAP": target, "futureSeed": future,
-                                              "redrawSessions": 1})
-                  for future in range(2, FUTURES_PER_REPLICATED_SCAN + 1)]
+    extras = [(f"{scan.tag}__f{future}", {"targetAP": target, "futureSeed": future,
+                                          "redrawSessions": 1})
+              for future in range(2, FUTURES_PER_REPLICATED_SCAN + 1)]
     outcomes = [simulate(args, tag, scan.arguments, {**extra, "captureObs": 0})
                 for tag, extra in extras]
     return 1 + len(outcomes), sum(outcome is None for outcome in outcomes)
-
-
-def heard_aps(args, scan: Scan, drawn: dict) -> list[int]:
-    """The indices of the APs whose beacon the scan's sweep decoded."""
-    projected = project(args.out_dir / f"{scan.tag}__draw", scan.tag, all_channels=False)
-    heard_macs = beacon_channels(projected.frames)
-    return [ap["index"] for ap in drawn["aps"] if ap["mac"].lower() in heard_macs]
 
 
 def simulate(args, tag: str, arguments: dict, extra: dict) -> dict | None:

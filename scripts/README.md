@@ -8,19 +8,18 @@ built from. A topology is one deployment of between two and eight APs and a
 random number of background stations; a candidate is the client standing
 somewhere else in that same deployment. The output is one directory per run:
 
-    t00007            a topology: one deployment of APs and background stations
-    t00007__c01       a candidate: that same client standing somewhere else
-    t00007__c01__ap1  a run: that candidate joining AP 1
+    t00007              a topology: one deployment of APs and background stations
+    t00007__c01         a scan: the candidate standing somewhere in it
+    t00007__c01__draw   a run: the scan's observation, the candidate then
+                        joining an AP the simulator draws among those it hears
 
-Under every frozen observation configuration the simulation is rerun once per
-AP, the candidate associating with a different one each time. That is what makes
-each AP's true throughput known, and those true throughputs are what we train
-on to predict what an AP will deliver before the client has associated with it.
+Each scan is simulated once, and the throughput the candidate measures after
+joining is the label of the AP it joined: what we train on to predict what an
+AP will deliver before the client has associated with it.
 
     .venv/bin/python3 scripts/simulate/run_sweep.py \
         --binary <path to the built simulator in your ns-3 tree> \
-        --out-dir data/runs --n-topologies 800 \
-        --candidates-per-topology 5 --workers 14
+        --out-dir data/runs_v2 --n-topologies 1000 --workers 14
 
 `--binary` is the executable ns-3 builds, not the source. The simulator itself
 lives in `sim/my-wifi-test.cc`, one level up from here: symlink that file into
@@ -43,13 +42,13 @@ was tuned to that channel, and done retuning, for the whole transmission.
 simulation wrote, adds summary statistics, and stores the result as NumPy arrays
 for quick access down the line.
 
-    .venv/bin/python3 scripts/tf/cache_dataset.py data/runs --out data/cache
+    .venv/bin/python3 scripts/tf/cache_dataset.py data/runs_v2 --out data/cache_v2
 
 That cache is then read a second time to build one aggregate CSV, one row per
-candidate AP, for the baseline models that work only from tabular data.
+scan, for the baseline models that work only from tabular data.
 
-    .venv/bin/python3 scripts/baselines/build_datatable.py data/cache \
-        --out data/aggregate.csv
+    .venv/bin/python3 scripts/baselines/build_datatable.py data/cache_v2 \
+        --out data/aggregate_v2.csv
 
 ## 3. Models
 
@@ -70,10 +69,10 @@ a few lines in `baselines/train.py`.
 Each model's training file sits in its own folder, but the train, validation and
 test split is done once, in `common/splits.py`.
 
-    .venv/bin/python3 scripts/tf/train.py data/cache \
+    .venv/bin/python3 scripts/tf/train.py data/cache_v2 \
         --model joint_ap --out results/joint_ap
 
-    .venv/bin/python3 scripts/baselines/train.py data/aggregate.csv \
+    .venv/bin/python3 scripts/baselines/train.py data/aggregate_v2.csv \
         --out-dir results/table
 
 The three `--model` choices are invoked the same way.
@@ -84,5 +83,5 @@ cells to a frozen language model under low-rank adapters instead. It combines
 with either grid model, so a pretrained backbone can be tried scoring every AP
 at once or one AP at a time.
 
-    .venv/bin/python3 scripts/tf/train.py data/cache \
+    .venv/bin/python3 scripts/tf/train.py data/cache_v2 \
         --model target_ap --grid-reader llm --out results/llm/target

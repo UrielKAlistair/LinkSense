@@ -2,16 +2,13 @@
 """This file trains three baseline models on the aggregate table constructed in
 ./build_datatable.py -- a regularised linear model and two tree ensembles.
 
-Common Heuristics -- strongest signal, least busy channel, and signal traded off
-against channel occupancy are also evaluated on their ability to pick the best AP.
-
 The file can be run at several --train-fraction values for a learning curve:
 each point fits on that share of the training topologies, keeping validation
-and test the same. If regret is still falling at 1.0, then it means
+and test the same. If MAE is still falling at 1.0, then it means
 that more simulation data would likely help.
 
 Run:
-  .venv/bin/python3 scripts/baselines/train.py data/aggregate.csv \
+  .venv/bin/python3 scripts/baselines/train.py data/aggregate_v2.csv \
       --out-dir results/table
 """
 
@@ -29,9 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from scripts.common.splits import (N_APS_COL, N_FOLDS, TOPOLOGY_COL,  # noqa: E402
                                    split_by_topology)
-from scripts.common.evaluate import (LABEL_COL, REGRET_CDF_MARGINS,  # noqa: E402
-                                     SCAN_COL, all_metrics, label_spread,
-                                     selection_metrics,
+from scripts.common.evaluate import (LABEL_COL, SCAN_COL,  # noqa: E402
+                                     regression_metrics,
                                      validation_selection_key)
 
 
@@ -53,18 +49,14 @@ def run_fold(df, feats, n_test_fold, n_folds, train_fraction=1.0):
     #    setting that decides best on the validation topologies.
     val_pred, test_pred, chosen = fit_models(train, val, test, feats, n_test_fold)
 
-    # 3. Score each family's kept setting, and the heuristics, on the held-out
-    #    scans. A rule is scored on selection alone: it ranks APs and does not
-    #    estimate Mbps, so its regression cells stay empty.
-    rules = heuristic_predictions(test, fit_frame=train)
-    res = pd.DataFrame([{"model": name, **all_metrics(test, pred)}
-                        for name, pred in test_pred.items()]
-                       + [{"model": name, **selection_metrics(test, pred)}
-                          for name, pred in rules.items()])
+    # 3. Score each family's kept setting on the held-out scans.
+    res = pd.DataFrame([{"model": name,
+                         **regression_metrics(test[LABEL_COL].to_numpy(), pred)}
+                        for name, pred in test_pred.items()])
     res["fold"] = n_test_fold
 
-    # 4. Keep the test rows themselves, so regret can be sliced afterwards.
-    rows = prediction_rows(test, {**rules, **test_pred}, n_test_fold)
+    # 4. Keep the test rows themselves, so the error can be sliced afterwards.
+    rows = prediction_rows(test, test_pred, n_test_fold)
     return res, chosen, test, test_pred, rows
 
 
@@ -187,73 +179,6 @@ def choose_by_validation_error(candidates, val):
 
 
 # ---------------------------------------------------------------------------
-# 3. The heuristics a client could use instead of a model
-# ---------------------------------------------------------------------------
-
-# None of these learns from the corpus, so they are a property of the dataset
-# rather than of a training run. Only rssi_minus_busy has anything to fit, and
-# it fits on the fold's training topologies like everything else here.
-
-# The occupancy the busy rules read. CCA counts energy that prevented reception
-# even where no header was decoded, which is what a chipset's channel-busy
-# counter reports.
-BUSY_COL = "feat_chan_cca_busy_frac"
-
-# Candidate values of k for the rssi_minus_busy rule, in dB of signal traded
-# against a fully busy channel; k = 0 is strongest_rssi. A fitted k on either
-# end means the optimum lies outside the range and the range needs widening.
-RSSI_BUSY_K_GRID = tuple(float(k) for k in range(0, 81, 5))
-
-
-def heuristic_predictions(df: pd.DataFrame, fit_frame: pd.DataFrame) -> dict[str, np.ndarray]:
-    """Per-AP scores from each rule, for the rows of `df`.
-
-    `fit_frame` supplies the training rows that rssi_minus_busy fits its one
-    parameter on; it must not overlap `df`, or that rule is being scored on data
-    it was tuned on. Every rule whose input columns are absent from `df` is left
-    out of the returned dict rather than faked.
-    """
-    preds = {}
-
-    # A flat score, so every AP in a scan ties. selection_metrics averages
-    # credit and regret across a tie, which makes this the exact expectation
-    # for a uniform pick rather than one noisy draw from it.
-    preds["random"] = np.zeros(len(df))
-
-    if "feat_ap_rssi_mean" in df:
-        preds["strongest_rssi"] = df["feat_ap_rssi_mean"].to_numpy()
-    if BUSY_COL in df:
-        preds["least_busy_channel"] = -df[BUSY_COL].to_numpy()
-    if "feat_ap_rssi_mean" in df and BUSY_COL in df:
-        k = fit_rssi_busy_k(fit_frame, BUSY_COL)
-        preds["rssi_minus_busy"] = (preds["strongest_rssi"]
-                                    - k * df[BUSY_COL].to_numpy())
-    return preds
-
-
-def fit_rssi_busy_k(train_df: pd.DataFrame, busy_column: str,
-                    grid: tuple[float, ...] = RSSI_BUSY_K_GRID) -> float:
-    """The k of the `RSSI - k*busy` rule with the lowest regret on TRAINING
-    rows, so the rule is never scored on rows it was tuned on.
-
-    Ties go to the smaller k. Raises rather than falling back to a fixed k: a
-    fitted rule in one experiment and an unfitted one in another would make
-    their numbers incomparable.
-    """
-    if len(train_df) == 0:
-        raise ValueError("cannot fit the rssi_minus_busy rule on an empty frame")
-    for column in ("feat_ap_rssi_mean", busy_column, LABEL_COL, SCAN_COL):
-        if column not in train_df:
-            raise ValueError(f"fit frame is missing {column!r}, needed to fit "
-                             "the rssi_minus_busy rule")
-    r = train_df["feat_ap_rssi_mean"].to_numpy()
-    b = train_df[busy_column].to_numpy()
-    scores = [(selection_metrics(train_df, r - k * b)["mean_regret_mbps"], k)
-              for k in grid]
-    return min(scores)[1]
-
-
-# ---------------------------------------------------------------------------
 # 4. The test rows a fold leaves behind
 # ---------------------------------------------------------------------------
 
@@ -265,7 +190,7 @@ def fit_rssi_busy_k(train_df: pd.DataFrame, busy_column: str,
 
 def prediction_rows(test, predictions, fold):
     """The fold's test rows: the identifiers and labels, the columns the slices
-    are cut on, and one pred_* column per model and heuristic."""
+    are cut on, and one pred_* column per model."""
     keep = ["topology_id", "scan_id", "ap_index", "label_throughput_mbps",
             "feat_ap_rssi_mean"]
     rows = test[keep + [c for c in test.columns if c.startswith("gt_")]].copy()
@@ -275,8 +200,8 @@ def prediction_rows(test, predictions, fold):
 
     # A scan is fully discovered when it heard a beacon from every AP the
     # deployment placed; where it heard fewer, some AP was never discovered.
-    group_sizes = rows.groupby("scan_id")["scan_id"].transform("size")
-    rows["discovery"] = np.where(group_sizes == rows["gt_n_aps"], "full", "partial")
+    rows["discovery"] = np.where(test["feat_rel_n_discovered_aps"] == test["gt_n_aps"],
+                                 "full", "partial")
     return rows
 
 
@@ -317,7 +242,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith("feat_")]
 
 
-# build_datatable.py emits one row per (scan, discovered AP). Only the feat_* columns
+# build_datatable.py emits one row per scan, for the AP it joined. Only the feat_* columns
 # of that row are observable before joining; the label, the identifiers and the
 # gt_* deployment sizes exist to score and slice, and never reach a model.
 
@@ -337,24 +262,15 @@ def assert_no_leakage(feature_cols: list[str]) -> None:
 
 
 def summary_table(agg: pd.DataFrame) -> pd.DataFrame:
-    """One row per model, formatted for display, lowest mean regret first."""
+    """One row per model, formatted for display, lowest mean MAE first."""
     show = pd.DataFrame({
-        "mae": agg[("mae", "mean")].map(lambda v: "-" if pd.isna(v) else f"{v:.3f}"),
-        "top1": agg[("top1_rate", "mean")].map("{:.3f}".format),
-        "regret_mbps": pd.Series(
-            [f"{m:.3f}" if pd.isna(sd) else f"{m:.3f} +/- {sd:.3f}"
-             for m, sd in zip(agg[("mean_regret_mbps", "mean")],
-                              agg[("mean_regret_mbps", "std")])],
-            index=agg.index),
-        **{f"regret_cdf_{round(m * 100)}pct":
-           agg[(f"regret_cdf_{round(m * 100)}pct", "mean")].map("{:.3f}".format)
-           for m in REGRET_CDF_MARGINS},
-        "regret_frac": agg[("mean_regret_frac", "mean")].map("{:.3f}".format),
-        "spearman": agg[("mean_spearman", "mean")].map("{:.3f}".format),
-        "r2": agg[("r2", "mean")].map(lambda v: "-" if pd.isna(v) else f"{v:.3f}"),
-        "r2_log": agg[("r2_log", "mean")].map(lambda v: "-" if pd.isna(v) else f"{v:.3f}"),
-    })
-    return show.loc[agg[("mean_regret_mbps", "mean")].sort_values().index]
+        "mae": [f"{m:.3f}" if pd.isna(sd) else f"{m:.3f} +/- {sd:.3f}"
+                for m, sd in zip(agg[("mae", "mean")], agg[("mae", "std")])],
+        "rmse": agg[("rmse", "mean")].map("{:.3f}".format),
+        "r2": agg[("r2", "mean")].map("{:.3f}".format),
+        "r2_log": agg[("r2_log", "mean")].map("{:.3f}".format),
+    }, index=agg.index)
+    return show.loc[agg[("mae", "mean")].sort_values().index]
 
 
 def write_results_table(show: pd.DataFrame, out_dir: Path, n_folds: int) -> None:
@@ -362,38 +278,27 @@ def write_results_table(show: pd.DataFrame, out_dir: Path, n_folds: int) -> None
     tex = show.reset_index()
     tex["model"] = tex["model"].str.replace("_", r"\_", regex=False)
     tex = tex.rename(columns={
-        "model": "Model", "mae": "MAE (Mbps)", "top1": "Top-1",
-        "regret_mbps": "Regret (Mbps)",
-        **{f"regret_cdf_{round(m * 100)}pct": f"Regret CDF ({round(m * 100)}\\%)"
-           for m in REGRET_CDF_MARGINS},
-        "regret_frac": "Regret (frac)",
-        "spearman": "Spearman",
+        "model": "Model", "mae": "MAE (Mbps)", "rmse": "RMSE (Mbps)",
         "r2": "$R^2$", "r2_log": "$R^2_{\\log}$"})
     (out_dir / "results_table.tex").write_text(tex.to_latex(
         index=False, escape=False,
-        caption=(f"AP-selection performance on held-out test groups, over the "
-                 f"{n_folds} folds of a rotation, each tested on topologies no "
-                 "other part of its run saw. Regret is the "
-                 "throughput given up relative to an oracle that always picks the "
-                 "best available AP. $R^2$ is reported only for models that predict "
-                 "throughput directly."),
+        caption=(f"Throughput prediction error on held-out test topologies, over "
+                 f"the {n_folds} folds of a rotation, each tested on topologies no "
+                 "other part of its run saw."),
         label="tab:results"))
 
 
 def write_stratified(preds_df: pd.DataFrame, out_dir: Path) -> None:
-    """Regret broken down by dataset dimension."""
-    # Every prediction column is worth a breakdown except random, whose regret
-    # carries the variance of the draw rather than anything about the slice.
-    models = [column[5:] for column in preds_df.columns
-              if column.startswith("pred_") and column != "pred_random"]
+    """MAE broken down by dataset dimension."""
+    models = [column[5:] for column in preds_df.columns if column.startswith("pred_")]
     dimensions = dimension_report(preds_df, models)
-    print("\n=== MEAN REGRET BY DATASET DIMENSION (Mbps, pooled over folds) ===")
+    print("\n=== MAE BY DATASET DIMENSION (Mbps, pooled over folds) ===")
     print(dimensions.to_string(index=False))
     dimensions.to_csv(out_dir / "stratified_dimensions.csv", index=False)
 
 
 def dimension_report(preds_df: pd.DataFrame, models: list[str]) -> pd.DataFrame:
-    """Regret by simulator regime and full/partial passive discovery."""
+    """MAE by simulator regime and full/partial passive discovery."""
     rows = []
     for dimension in ("gt_n_aps", "discovery"):
         if dimension not in preds_df:
@@ -405,39 +310,36 @@ def dimension_report(preds_df: pd.DataFrame, models: list[str]) -> pd.DataFrame:
                 "scans": subset.scan_id.nunique(),
             }
             for model in models:
-                row[model] = selection_metrics(
-                    subset, subset[f"pred_{model}"].to_numpy())["mean_regret_mbps"]
+                row[model] = float(np.mean(np.abs(
+                    subset[LABEL_COL] - subset[f"pred_{model}"])))
             rows.append(row)
     return pd.DataFrame(rows)
 
 
 def make_figures(test, preds, agg, best_model: str, out_dir: Path):
-    """Two figures: every model's regret side by side, and the best one's
+    """Two figures: every model's MAE side by side, and the best one's
     predictions against the truth."""
     # imported here rather than at module scope: only the figures need matplotlib
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    # Regret, best first, with the learned models coloured apart from the
-    # heuristics they have to beat; the bar's error is the spread over folds.
-    learned = set(preds)
-    order = agg.sort_values(("mean_regret_mbps", "mean"))
+    # MAE, best first; the bar's error is the spread over folds.
+    order = agg.sort_values(("mae", "mean"))
     labels = order.index.tolist()
-    means = order[("mean_regret_mbps", "mean")].to_numpy()
-    errs = np.nan_to_num(order[("mean_regret_mbps", "std")].to_numpy())
+    means = order[("mae", "mean")].to_numpy()
+    errs = np.nan_to_num(order[("mae", "std")].to_numpy())
 
     fig, ax = plt.subplots(figsize=(7.2, 3.8))
-    ax.barh(labels, means, xerr=errs,
-            color=["#c44e52" if m in learned else "#8c8c8c" for m in labels],
+    ax.barh(labels, means, xerr=errs, color="#c44e52",
             error_kw=dict(ecolor="#333333", lw=0.9, capsize=3))
-    ax.set_xlabel("mean regret vs oracle (Mbps, lower is better)")
-    ax.set_title("Cost of choosing the wrong AP")
+    ax.set_xlabel("MAE (Mbps, lower is better)")
+    ax.set_title("Throughput prediction error")
     ax.invert_yaxis()
     for y, v in enumerate(means):
         ax.text(v + max(means) * 0.01, y, f"{v:.2f}", va="center", fontsize=8)
     fig.tight_layout()
-    fig.savefig(out_dir / "regret.pdf")
+    fig.savefig(out_dir / "mae.pdf")
     plt.close(fig)
 
     # The scatter shows one fold's rows, but `best_model` is chosen by the
@@ -464,7 +366,7 @@ def make_figures(test, preds, agg, best_model: str, out_dir: Path):
 
 # main() runs every fold of the rotation, stacks their per-fold metrics into one
 # frame and averages it. What that leaves on disk is the per-fold numbers, their
-# fold-average, the settings each family won with, the sliced regret and the figures.
+# fold-average, the settings each family won with, the sliced error and the figures.
 
 
 def parse_args():
@@ -499,7 +401,6 @@ def main():
     feats = feature_columns(df)
     assert_no_leakage(feats)
     print(f"rows={len(df)} scans={df.scan_id.nunique()} features={len(feats)}")
-    print(f"overall oracle: {json.dumps(label_spread(df))}\n")
 
     all_res, all_chosen, pred_rows = [], {}, []
     # The scatter figure shows the rows of one fold; the last is as good as any,
@@ -512,7 +413,7 @@ def main():
         res, chosen, test, test_pred, rows = run_fold(
             df, feats, fold, args.folds, args.train_fraction)
         pred_rows.append(rows)
-        print(res[["model", "mae", "r2", "mean_regret_mbps"]]
+        print(res[["model", "mae", "rmse", "r2"]]
               .to_string(index=False))
         all_res.append(res)
         all_chosen[f"fold_{fold}"] = chosen
@@ -521,10 +422,6 @@ def main():
     # Averaging the folds is what makes a difference between two models
     # readable: the spread over folds says how much of one is the luck of which
     # topologies a fold happened to hold.
-    # The learned models are whatever run_fold actually trained. Naming them by
-    # excluding the heuristics instead would silently promote a newly added
-    # heuristic into the choice of best model.
-    learned = sorted(final_pred)
     res_all = pd.concat(all_res, ignore_index=True)
     agg = res_all.drop(columns="fold").groupby("model", sort=False).agg(["mean", "std"])
     show = summary_table(agg)
@@ -538,7 +435,7 @@ def main():
 
     # Chosen on the aggregate over every fold, so the figure does not follow
     # whichever model happened to win the last one.
-    best_model = min(learned, key=lambda name: agg.loc[name, ("mean_regret_mbps", "mean")])
+    best_model = agg[("mae", "mean")].idxmin()
     make_figures(final_test, final_pred, agg, best_model, args.out_dir)
 
     # Everything a later question might need: the per-fold metrics, their
@@ -550,7 +447,7 @@ def main():
         "rows": int(len(df)), "groups": int(df.scan_id.nunique()),
         "topologies": int(df.topology_id.nunique()) if "topology_id" in df else None,
         "n_features": len(feats), "folds": folds,
-        "oracle": label_spread(df), "best_model": best_model,
+        "best_model": best_model,
     }, indent=2))
     print(f"\nwrote results to {args.out_dir}")
 

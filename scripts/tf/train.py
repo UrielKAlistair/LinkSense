@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Train a cell model on the cached scans, and score it on held-out topologies
-against the reference rules.
+"""Train a cell model on the cached scans, and score it on held-out topologies.
 
 INPUT
   cache_dir, written by cache_dataset.py: <scan_id>.npz per scan, and _index.npz.
@@ -17,7 +16,7 @@ INPUT
   never against that run's average over folds.
 
 OUTPUT, in out_dir (results/<model> unless given)
-  results_raw.csv   one row per fold and per model or reference rule
+  results_raw.csv   one row per fold
   summary.csv       each metric's mean and standard deviation across folds
   training.json     per fold: the epoch kept and the validation curve
   fold<k>.pt        the model kept for fold k, with the statistics its inputs
@@ -39,10 +38,10 @@ PROCESS, per fold
   2. Fit every standardisation on the training scans alone.
   3. Train for a fixed number of epochs, the learning rate falling along a
      cosine to zero: squared error for the first epochs, then Gaussian negative
-     log likelihood. Keep the epoch whose predictions give the lowest regret on
-     the validation scans, Spearman breaking ties.
-  4. Predict each test AP's throughput with an interval, and score it and the
-     reference rules with common.evaluate.
+     log likelihood. Keep the epoch whose predictions give the lowest MAE on
+     the validation scans, RMSE breaking ties.
+  4. Predict each test AP's throughput with an interval, and score it with
+     common.evaluate.
   5. Predict the test APs again from each secondary readout.
 
 Run:
@@ -76,8 +75,8 @@ from scripts.tf.cell_grid_model import READOUTS  # noqa: E402
 from scripts.tf.joint_ap_model import JointAPModel  # noqa: E402
 from scripts.tf.layers import TAG_MODES, CellBatch  # noqa: E402
 from scripts.tf.target_ap_model import TargetAPModel  # noqa: E402
-from scripts.common.evaluate import (LABEL_COL, SCAN_COL, all_metrics,  # noqa: E402
-                                     selection_metrics, validation_selection_key)
+from scripts.common.evaluate import (LABEL_COL, SCAN_COL,  # noqa: E402
+                                     regression_metrics, validation_selection_key)
 from scripts.common.projection import SCAN_CHANNELS  # noqa: E402
 from scripts.common.splits import N_FOLDS, split_rows_by_topology  # noqa: E402
 
@@ -102,9 +101,6 @@ WARMUP_EPOCHS = 5
 EMA_HALF_LIFE_EPOCHS = 1.0
 SWA_EPOCHS = 15
 
-# What the head's outputs mean and what is fitted to them.
-OBJECTIVES = ("gaussian", "ranking")
-
 # A model trained from scratch and a frozen backbone under adapters want
 # different optimiser settings, so --lr and --weight-decay default per model
 # rather than to one pair that would be an order of magnitude out for one.
@@ -125,8 +121,8 @@ Z_50, Z_90 = 0.6745, 1.6449
 
 def run_fold(cache: Cache, fold: int, args: argparse.Namespace,
              progress: Progress | None) -> tuple[pd.DataFrame, dict]:
-    """Train and score one fold: one row per model and reference rule, and the
-    record of its training."""
+    """Train and score one fold: one row of metrics, and the record of its
+    training."""
     # 1. Split by topology, this fold testing and the next validating.
     train_scans, val_scans, test_scans = split_rows_by_topology(
         cache.topology_ids, cache.configured_n_aps, test_fold=fold, n_folds=args.folds)
@@ -147,7 +143,6 @@ def run_fold(cache: Cache, fold: int, args: argparse.Namespace,
         record, readouts = train(model, cache, train_scans, val_scans, scale, args,
                                  np.random.default_rng(seed), fold, progress)
         torch.save({"model": args.model, "grid_reader": args.grid_reader,
-                    "objective": args.objective,
                     "decoder_passes": args.decoder_passes,
                     "state_dict": trainable_state(model),
                     "scale": dataclasses.asdict(scale.state()),
@@ -159,10 +154,9 @@ def run_fold(cache: Cache, fold: int, args: argparse.Namespace,
                     "lora_rank": args.lora_rank},
                    args.out / f"fold{fold}.pt")
 
-    # 4. Predict the test APs, score them against the reference rules, and
-    #    keep each AP's prediction.
+    # 4. Predict the test APs, score them, and keep each AP's prediction.
     mu, log_var = predict(model, cache, test_scans, scale, args)
-    results = score(cache, test_scans, mu, log_var, scale, args.model, args.objective)
+    results = score(cache, test_scans, mu, log_var, scale, args.model)
     predictions = ap_frame(cache, test_scans)
     predictions["pred"] = throughput_mbps(labelled(cache, test_scans, mu), scale)
     predictions["pred_log1p_mean"] = scale.log1p_throughput(labelled(cache, test_scans, mu))
@@ -260,11 +254,6 @@ def load_fold(cache: Cache, fold: int, args: argparse.Namespace
     if stored != (cache.frame_names, cache.aggregate_names, cache.descriptor_names):
         raise SystemExit(f"{path} was trained on a cache with different columns "
                          f"than {args.cache_dir}; retrain rather than score it")
-    if checkpoint.get("objective", "gaussian") != args.objective:
-        raise SystemExit(
-            f"{path} was trained under the "
-            f"{checkpoint.get('objective', 'gaussian')} objective and this run "
-            f"asks for {args.objective}; its outputs do not mean the same thing")
     if checkpoint.get("decoder_passes", 1) != args.decoder_passes:
         raise ValueError(f"{path} was trained with {checkpoint.get('decoder_passes', 1)} decoder "
                          f"passes and --decoder-passes asks for {args.decoder_passes}")
@@ -573,10 +562,8 @@ def train(model: CellModel, cache: Cache, train_scans: np.ndarray,
         started = time.time()
         model.train()
         # The warm-up exists so the variance cannot widen before the mean is
-        # worth anything. A ranking run predicts no variance, so it has none.
-        ranking = args.objective == "ranking"
+        # worth anything.
         with_variance = epoch >= WARMUP_EPOCHS
-        keepable = ranking or with_variance
         losses, grad_norms = [], []
         order = rng.permutation(train_scans)
         for start in range(0, len(order), args.batch_size):
@@ -585,9 +572,7 @@ def train(model: CellModel, cache: Cache, train_scans: np.ndarray,
                 scale, args, rng)
             with autocast(args.device):
                 mu, log_var = model(batch)
-            loss = (listnet_loss(mu.float(), target, mask, args.rank_temperature)
-                    if ranking else
-                    gaussian_nll(mu.float(), log_var.float(), target, mask, with_variance))
+            loss = gaussian_nll(mu.float(), log_var.float(), target, mask, with_variance)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             grad_norms.append(torch.nn.utils.clip_grad_norm_(training, 1.0).item())
@@ -613,7 +598,7 @@ def train(model: CellModel, cache: Cache, train_scans: np.ndarray,
                       "seconds": round(time.time() - started, 1)})
         print(f"    epoch {epoch:3d}  train {np.mean(losses):8.4f}  "
               f"val MAE {key[0]:.4f}  {time.time() - started:5.1f}s", flush=True)
-        if keepable and key < best_key:
+        if with_variance and key < best_key:
             best_key, best_epoch = key, epoch
             # What trains, and not the frozen backbone beside it: keeping the
             # whole state dict here puts a second copy of the backbone on the
@@ -691,37 +676,6 @@ def gaussian_nll(mu: torch.Tensor, log_var: torch.Tensor, target: torch.Tensor,
     else:
         loss = 0.5 * (target - mu) ** 2
     return (loss * mask).sum() / mask.sum().clamp(min=1.0)
-
-
-def listnet_loss(score: torch.Tensor, target: torch.Tensor, mask: torch.Tensor,
-                 temperature: float) -> torch.Tensor:
-    """Cross-entropy between the scan's predicted choice distribution and the
-    one its labels imply, averaged over scans.
-
-    The head's first output is read as a score rather than a throughput: a
-    softmax over a scan's discovered APs turns the scores into the probability
-    of each being the best, and the labels are put through the same softmax to
-    say what that probability should have been. Padded APs are barred from both
-    distributions. `temperature` sets how sharp the target is; at 0 it is
-    one-hot on the best AP, and a tie shares the mass evenly.
-
-    Nothing here reads the scale of a score, only its order within one scan, so
-    the number a model returns is no longer a throughput and the regression
-    metrics do not apply to it.
-    """
-    barred = torch.finfo(score.dtype).min
-    predicted = torch.log_softmax(score.masked_fill(~mask, barred), dim=-1)
-    if temperature > 0:
-        wanted = torch.softmax((target / temperature).masked_fill(~mask, barred), dim=-1)
-    else:
-        best = target.masked_fill(~mask, -torch.inf).max(dim=-1, keepdim=True).values
-        ties = (target >= best) & mask
-        wanted = ties.to(score.dtype) / ties.sum(dim=-1, keepdim=True).clamp(min=1)
-    # A scan with nothing to choose between teaches nothing, and its row of the
-    # softmax is degenerate rather than wrong.
-    scored = mask.sum(dim=-1) > 1
-    per_scan = -(wanted * predicted).sum(dim=-1)
-    return (per_scan * scored).sum() / scored.sum().clamp(min=1)
 
 
 def make_batch(scans: list[CachedScan], scale: Scale, args: argparse.Namespace,
@@ -851,30 +805,14 @@ def predict(model: CellModel, cache: Cache, positions: np.ndarray, scale: Scale,
 
 
 def score(cache: Cache, test_scans: np.ndarray, mu: list[np.ndarray],
-          log_var: list[np.ndarray], scale: Scale, name: str,
-          objective: str = "gaussian") -> pd.DataFrame:
+          log_var: list[np.ndarray], scale: Scale, name: str) -> pd.DataFrame:
     """One row: every metric on the test scans, with the model's calibration.
 
     The model's throughput is the median of its prediction, expm1 of the
     predicted log1p mean. Coverage is the share of test APs whose log1p label
-    falls inside the central 50% and 90% of their predicted distribution. The
-    heuristics this is measured against are scored once, on their own, by
-    baselines/train.py.
-
-    A ranking run returns an order rather than a throughput, so the columns
-    that read a prediction's scale - the regression errors and the coverage of
-    its interval - are left empty for it instead of being filled with the
-    reading of a number that is not a throughput.
+    falls inside the central 50% and 90% of their predicted distribution.
     """
     test_frame = ap_frame(cache, test_scans)
-    if objective == "ranking":
-        return pd.DataFrame([{
-            "model": name,
-            **{column: float("nan") for column in ("mae", "rmse", "r2", "r2_log")},
-            **selection_metrics(test_frame, labelled(cache, test_scans, mu)),
-            "coverage_50": float("nan"), "coverage_90": float("nan"),
-            "mean_spread_log1p": float("nan"),
-        }])
     mu, log_var = (labelled(cache, test_scans, values) for values in (mu, log_var))
     log_mean = scale.log1p_throughput(mu)
     log_spread = np.exp(0.5 * log_var) * scale.target_std
@@ -883,7 +821,7 @@ def score(cache: Cache, test_scans: np.ndarray, mu: list[np.ndarray],
     miss = np.abs(np.log1p(test_frame[LABEL_COL].to_numpy()) - log_mean)
     return pd.DataFrame([{
         "model": name,
-        **all_metrics(test_frame, throughput),
+        **regression_metrics(test_frame[LABEL_COL].to_numpy(), throughput),
         "coverage_50": float(np.mean(miss <= Z_50 * log_spread)),
         "coverage_90": float(np.mean(miss <= Z_90 * log_spread)),
         "mean_spread_log1p": float(np.mean(log_spread)),
@@ -950,15 +888,6 @@ def main() -> int:
                         help="who reads the grid in stage 2: this repository's "
                              "encoder blocks, or a pretrained language model "
                              "under adapters. Ignored by --model binned")
-    parser.add_argument("--objective", choices=OBJECTIVES, default="gaussian",
-                        help="gaussian fits each AP's throughput and its "
-                             "variance; ranking reads the head's first output "
-                             "as a score and fits the choice between a scan's "
-                             "APs, leaving the regression metrics undefined")
-    parser.add_argument("--rank-temperature", type=float, default=1.0,
-                        help="how sharp --objective ranking makes the target "
-                             "distribution over a scan's APs; 0 puts all of it "
-                             "on the best AP")
     parser.add_argument("--tag-mode", choices=TAG_MODES, default="codes",
                         help="fixed tag directions with learned lengths, or "
                              "learned vectors initialised at standard deviation 0.02")
@@ -1000,9 +929,7 @@ def main() -> int:
                         help="the model's token width (joint_ap and target_ap)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
-    if args.rank_temperature < 0:
-        parser.error("--rank-temperature is a temperature, so it cannot be negative")
-    if args.objective == "gaussian" and args.epochs <= WARMUP_EPOCHS:
+    if args.epochs <= WARMUP_EPOCHS:
         parser.error(f"--epochs must exceed the {WARMUP_EPOCHS} warm-up epochs, "
                      "or no epoch trains the variance and none can be kept")
     if args.only_fold is not None and not 0 <= args.only_fold < args.folds:
@@ -1045,7 +972,7 @@ def main() -> int:
         results.append(fold_results)
         records[f"fold{fold}"] = record
         shown = fold_results.set_index("model").loc[
-            [args.model], ["mae", "mean_regret_mbps", "mean_spearman"]]
+            [args.model], ["mae", "rmse", "coverage_50", "coverage_90"]]
         print(shown.to_string(float_format=lambda x: f"{x:.3f}"), flush=True)
 
     raw = pd.concat(results, ignore_index=True)
@@ -1056,8 +983,7 @@ def main() -> int:
     # models leaves the curves of the run that produced them in place.
     if not args.evaluate_only:
         (args.out / "training.json").write_text(json.dumps(records, indent=2))
-    columns = ["mae", "rmse", "r2", "top1_rate", "regret_cdf_5pct",
-               "mean_regret_mbps", "mean_spearman", "coverage_50", "coverage_90"]
+    columns = ["mae", "rmse", "r2", "coverage_50", "coverage_90"]
     print("\nmean over folds:" if len(rotations) > 1
           else f"\nfold {rotations[0]}:")
     print(summary.xs("mean", axis=1, level=1)[columns].to_string(

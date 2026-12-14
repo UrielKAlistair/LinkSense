@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""This file builds an aggregate table: one row of summary statistics per target AP.
+"""This file builds an aggregate table: one row of summary statistics per scan, for the AP it joined.
 
 This is to be run once the dataset cache has been constructed by tf/cache_dataset.py. 
 This file constructs a single tabular database, in which a row summarises all of one
 observation window into the statistics the throughput of one AP is predicted from. 
-A row is emitted for every target AP of every scan.
+A row is emitted for the AP each scan joined.
 
 INPUT
   cache_dir, written by tf/cache_dataset.py: <scan_id>.npz per scan, and
   _index.npz.
 
-OUTPUT: a CSV with one row per (scan, discovered AP)
+OUTPUT: a CSV with one row per scan, for the AP it joined
   topology_id, scan_id, ap_index   identifiers; ap_index counts the discovered APs
   feat_chan_*  the AP's channel
   feat_ap_*    the AP's own BSS
@@ -215,8 +215,8 @@ def main() -> int:
     # imported here rather than at module scope: only writing needs it
     import pandas as pd
 
-    # Features are computed over every discovered AP; only the APs a run
-    # joined carry a label and make a row.
+    # Features are computed over every discovered AP; only the AP the scan
+    # joined carries a label and makes a row.
     table = pd.DataFrame(rows).dropna(subset=["label_throughput_mbps"])
     args.out.parent.mkdir(parents=True, exist_ok=True)
     table.to_csv(args.out, index=False)

@@ -39,10 +39,13 @@ to this numeric task, beat small purpose-built models and tabular baselines?
   background station one UDP flow, up or down, with exponential on/off sessions
   and log-normal offered load; every nuisance parameter drawn per topology.
 - Scan: 3 channels × 110 ms dwells, 18 passes in 6 s, join at 8 s.
-- Counts: 1,000 topologies, 5,000 scans, 6,790 runs (0 failures); 4,858 scans
-  kept (142, or 2.8%, never heard the AP they joined); 6,444 labelled APs;
-  19,773 discovered APs. Labels: mean 33.4, median 37.1, sd 19.0, max 58.3
-  Mbit/s; 5.4% exactly zero.
+- Counts: 1,000 topologies, 5,000 scans, one run each (0 failures); 4,858 scans
+  kept (142, or 2.8%, never heard the AP they joined), each one labelled AP;
+  19,773 discovered APs. Labels: mean 33.0, median 36.4, sd 19.1, max 58.3
+  Mbit/s; 5.9% exactly zero. Every scan labels only the AP it joined: the
+  matched replays once run in one topology in ten were deleted on 15 Dec 2026
+  (decided by the user), and `data/aggregate_v2.csv` and `data/cache_v2` still
+  hold their 1,586 extra labels until they are rebuilt from the final corpus.
 - Data: `data/runs_v2` (raw), `data/cache_v2` (per-scan arrays),
   `data/aggregate_v2.csv` (one row per labelled AP, 32 aggregate features).
   `data/` is not in git.
@@ -113,9 +116,9 @@ All measured on the laptop, one seed unless stated; files under `results/v2/`.
 1. Copy the v2 corpus to PARAM Rudra, rebuild the simulator there and pilot
    about 10 topologies to see whether it reproduces the laptop runs. A failed
    reproduction is acceptable ("it's just more data"); the pilot is not.
-2. Extend the corpus to 15,000 labelled APs in total (about 1,330 more
-   topologies, estimated). Then draw the final split, 75/12.5/12.5 of all
-   topologies with a fixed seed, and write it over `splits/test_v2.txt` and
+2. Extend the corpus to 15,000 labelled APs in total (about 2,090 more
+   topologies at 4.86 kept scans each, estimated: `N_TOPOLOGIES=3100`). Then
+   draw the final split, 75/12.5/12.5 of all topologies with a fixed seed, and write it over `splits/test_v2.txt` and
    `splits/validation_v2.txt` (which now hold the 203 + 203 fold-0 topologies
    of the first 1,000); the training code does not read them yet.
 3. A separate noise-floor job with sessions redrawn, after the split:
