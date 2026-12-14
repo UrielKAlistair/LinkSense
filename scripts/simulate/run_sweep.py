@@ -55,7 +55,7 @@ MAX_APS = 8
 MEAN_OCCUPANCY = (0.3, 4.0)      # * stations per room
 OCCUPANCY_SHAPE = (0.3, 10.0)    # * small crowds a few rooms
 LOAD_MEDIAN_MBPS = (0.3, 10.0)   # * per station, while in a session
-DOWNLINK_FRACTION = (0.0, 1.0)
+DOWNLINK_FRACTION = (0.5, 1.0)
 
 SCANS_PER_TOPOLOGY = 2
 # A replicated scan's drawn AP runs under FUTURES_PER_REPLICATED_SCAN futures,
