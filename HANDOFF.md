@@ -35,7 +35,7 @@ to this numeric task, beat small purpose-built models and tabular baselines?
 - Design (full entries with reasons in `report/design_choices.md`, "Simulator
   v2"): TGax residential floor of 10 m rooms, 2–8 APs, Poisson stations per room
   with gamma-distributed means; TGax path loss, powers 20/15 dBm, gains
-  0/−2 dBi; time-correlated Nakagami fading (m = 1.4, Doppler 0.2 Hz); every
+  0/−2 dBi; time-correlated Nakagami fading (m = 1.28, Doppler 0.2 Hz); every
   background station one UDP flow, up or down, with exponential on/off sessions
   and log-normal offered load; every nuisance parameter drawn per topology.
 - Scan: 3 channels × 110 ms dwells, 18 passes in 6 s, join at 8 s.
@@ -113,12 +113,11 @@ All measured on the laptop, one seed unless stated; files under `results/v2/`.
 
 ## 6. The plan (set by the user on 14 Dec 2026)
 
-1. Copy the v2 corpus to PARAM Rudra, rebuild the simulator there and pilot
-   about 10 topologies to see whether it reproduces the laptop runs. A failed
-   reproduction is acceptable ("it's just more data"); the pilot is not.
-2. Extend the corpus to 15,000 labelled APs in total (about 2,090 more
-   topologies at 4.86 kept scans each, estimated: `N_TOPOLOGIES=3100`). Then
-   draw the final split, 75/12.5/12.5 of all topologies with a fixed seed, and write it over `splits/test_v2.txt` and
+1. Rebuild the simulator on PARAM Rudra and pilot about 10 topologies.
+2. Simulate the whole corpus afresh: the fading shape changed to m = 1.28 on
+   15 Dec 2026, and the laptop corpus (runs, cache, aggregate table) was
+   deleted that day at the user's word. 15,000 labelled APs in total (about
+   3,100 topologies at 4.86 kept scans each, estimated). Then draw the final split, 75/12.5/12.5 of all topologies with a fixed seed, and write it over `splits/test_v2.txt` and
    `splits/validation_v2.txt` (which now hold the 203 + 203 fold-0 topologies
    of the first 1,000); the training code does not read them yet.
 3. A separate noise-floor job with sessions redrawn, after the split:

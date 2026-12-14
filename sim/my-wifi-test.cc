@@ -1314,7 +1314,7 @@ CandidatePhyState(Time, Time duration, WifiPhyState state)
 // rngSeed, later steps from one also seeded by futureSeed, so every run of a
 // scan shares the fades before the join and every future redraws them after.
 // ---------------------------------------------------------------------------
-constexpr double kNakagamiM = 1.4;
+constexpr double kNakagamiM = 1.28;
 constexpr double kEnvironmentalSpeedMps = 0.089 / 3.6;
 constexpr double kMidBandHz = 2.437e9;
 constexpr double kDopplerHz = kEnvironmentalSpeedMps * kMidBandHz / 299792458.0;
