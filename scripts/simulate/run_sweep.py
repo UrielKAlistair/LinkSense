@@ -57,7 +57,7 @@ OCCUPANCY_SHAPE = (0.3, 10.0)    # * small crowds a few rooms
 LOAD_MEDIAN_MBPS = (0.3, 10.0)   # * per station, while in a session
 DOWNLINK_FRACTION = (0.0, 1.0)
 
-SCANS_PER_TOPOLOGY = 5
+SCANS_PER_TOPOLOGY = 2
 # A replicated scan's drawn AP runs under FUTURES_PER_REPLICATED_SCAN futures,
 # the __draw run's own among them.
 FUTURES_PER_REPLICATED_SCAN = 5

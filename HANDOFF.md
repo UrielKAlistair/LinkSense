@@ -116,8 +116,8 @@ All measured on the laptop, one seed unless stated; files under `results/v2/`.
 1. Rebuild the simulator on PARAM Rudra and pilot about 10 topologies.
 2. Simulate the whole corpus afresh: the fading shape changed to m = 1.28 on
    15 Dec 2026, and the laptop corpus (runs, cache, aggregate table) was
-   deleted that day at the user's word. 15,000 labelled APs in total (about
-   3,100 topologies at 4.86 kept scans each, estimated). Then draw the final split, 75/12.5/12.5 of all topologies with a fixed seed, and write it over `splits/test_v2.txt` and
+   deleted that day at the user's word. 15,000 labelled APs in total, two scans per
+   topology (about 7,750 topologies at 1.94 kept scans each, estimated). Then draw the final split, 75/12.5/12.5 of all topologies with a fixed seed, and write it over `splits/test_v2.txt` and
    `splits/validation_v2.txt` (which now hold the 203 + 203 fold-0 topologies
    of the first 1,000); the training code does not read them yet.
 3. A separate noise-floor job with sessions redrawn, after the split:

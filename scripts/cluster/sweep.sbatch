@@ -8,8 +8,8 @@
 #
 # Run, from the repository root on a login node:
 #   sbatch -p debug -t 00:30:00 --export=ALL,N_TOPOLOGIES=10,OUT_DIR=data/pilot_param scripts/cluster/sweep.sbatch
-#   sbatch --export=ALL,N_TOPOLOGIES=3100,OUT_DIR=data/runs_v2 scripts/cluster/sweep.sbatch
-#   sbatch --export=ALL,N_TOPOLOGIES=3100,OUT_DIR=data/floor_v2,REPLICATE=splits/test_v2.txt scripts/cluster/sweep.sbatch
+#   sbatch --export=ALL,N_TOPOLOGIES=7750,OUT_DIR=data/runs_v2 scripts/cluster/sweep.sbatch
+#   sbatch --export=ALL,N_TOPOLOGIES=7750,OUT_DIR=data/floor_v2,REPLICATE=splits/test_v2.txt scripts/cluster/sweep.sbatch
 #SBATCH -J wifi-sweep
 #SBATCH -A iitm
 #SBATCH -p small
