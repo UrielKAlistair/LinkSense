@@ -76,6 +76,3 @@ not track. Where something was not recorded at the time, the entry says so.
   The committed scripts are their final state: results the notes mark as "old
   code" (for example the first encoder seeds) ran on an earlier state and may
   not reproduce exactly.
-- Pilots kept beside the corpus, from earlier states of the simulator during its
-  design: `data/runs_v2_pilot` (before fading), `runs_v2_fade_pilot`,
-  `runs_v2_fade_pilot2` (fading settings).
