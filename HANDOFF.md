@@ -54,17 +54,21 @@ to this numeric task, beat small purpose-built models and tabular baselines?
 ## 4. Protocol (decided 14 Dec 2026)
 
 - Every model is trained, selected and scored on **one held-out set of test
-  topologies**: the fold-0 split of `scripts/common/splits.py` (203 test
-  topologies, 986 scans, 1,298 labelled APs; validation is fold 1). Only these
-  numbers are reported. Five-fold means are not part of the protocol; do not
-  call the split "fold 0" in anything external.
+  topologies**: once the corpus is final, one random split of all its
+  topologies with a fixed seed, 75% training and 12.5% each validation and
+  test (decided 15 Dec 2026). Only these numbers are reported. Five-fold means
+  are not part of the protocol. The results so far use the fold-0 split of
+  `scripts/common/splits.py` on the first 1,000 topologies (203 test
+  topologies, 986 scans, 1,298 labelled APs) and are all redone on the final
+  split.
 - MAE (Mbit/s) is the yardstick and picks epochs and hyperparameters on
   validation. It is not the training loss and not "the objective".
 - Gaps between models get intervals from a paired bootstrap over test
   topologies (`scripts/scratch_v2/paired_bootstrap.py`). A gap inside the
   interval is not a win.
 - Fold 0 is the easiest split by labels, so its MAEs are optimistic in absolute
-  terms; comparisons between models on it are fair.
+  terms; comparisons between models on it are fair. The final split replaces
+  it.
 
 ## 5. Results so far (test MAE on the held-out topologies, Mbit/s)
 
@@ -109,15 +113,15 @@ All measured on the laptop, one seed unless stated; files under `results/v2/`.
 1. Copy the v2 corpus to PARAM Rudra, rebuild the simulator there and pilot
    about 10 topologies to see whether it reproduces the laptop runs. A failed
    reproduction is acceptable ("it's just more data"); the pilot is not.
-2. Pin the current test and validation topology IDs: new topologies would
-   otherwise reshuffle `splits.py`. The IDs are in `splits/test_v2.txt` and
-   `splits/validation_v2.txt`; the training code does not read them yet. Extend the corpus to 15,000 labelled
-   APs in total (about 1,330 more topologies, estimated); new topologies go to
-   training only.
-3. A separate noise-floor job with sessions redrawn:
+2. Extend the corpus to 15,000 labelled APs in total (about 1,330 more
+   topologies, estimated). Then draw the final split, 75/12.5/12.5 of all
+   topologies with a fixed seed, and write it over `splits/test_v2.txt` and
+   `splits/validation_v2.txt` (which now hold the 203 + 203 fold-0 topologies
+   of the first 1,000); the training code does not read them yet.
+3. A separate noise-floor job with sessions redrawn, after the split:
    `run_sweep.py --replicate splits/test_v2.txt --out-dir data/floor_v2`, which
-   runs every scan of the 203 test topologies as its `__draw` plus 4 futures
-   (1,015 scans, 5,075 runs). The smoke test on t00007 reproduced the corpus's
+   runs every scan of the test topologies as its `__draw` plus 4 futures
+   (about 290 topologies, 7,300 runs, estimated). The smoke test on t00007 reproduced the corpus's
    `__draw` run exactly on the laptop.
 4. Retrain every model on the bigger training set and the same test set:
    ridge, forest, hist_gbr, tuned GBDT, TabPFN, TabICL, the encoder,
