@@ -10,21 +10,22 @@ runs/
 dump/
 results*/
 logs/
-# Everything in report/ is scratch EXCEPT the paper source, its PDF, the design
-# choices record, the class file it is built with, and the figures it \inputs.
-# Note this must be `report/*`, not `report/`: a trailing slash tells git not
-# to descend into the directory at all, and negations below would never be
-# consulted. The same applies to the figure directory one level down.
+# Everything in report/ is scratch EXCEPT the design choices record and the v1
+# paper: its source, its PDF, its class file and the figures it \inputs.
+# Patterns must end in `/*`, not `/`: a trailing slash tells git not to descend
+# into the directory at all, and the negations below would never be consulted.
 report/*
-!report/*.tex
-!report/*.pdf
 !report/design_choices.md
-!report/IEEEtran.cls
-!report/arch_figures_tikz/
-report/arch_figures_tikz/*
-!report/arch_figures_tikz/archstyle.tex
-!report/arch_figures_tikz/fig_architecture.tex
-!report/arch_figures_tikz/fig_deployment.tex
-!report/arch_figures_tikz/fig_scan.tex
+!report/v1_report/
+report/v1_report/*
+!report/v1_report/simulator_v1_ieee.tex
+!report/v1_report/simulator_v1_ieee.pdf
+!report/v1_report/IEEEtran.cls
+!report/v1_report/arch_figures_tikz/
+report/v1_report/arch_figures_tikz/*
+!report/v1_report/arch_figures_tikz/archstyle.tex
+!report/v1_report/arch_figures_tikz/fig_architecture.tex
+!report/v1_report/arch_figures_tikz/fig_deployment.tex
+!report/v1_report/arch_figures_tikz/fig_scan.tex
 # the Android rule waits on BSS Load; keep it out of the tree for now
 scripts/baselines/android_throughput.py

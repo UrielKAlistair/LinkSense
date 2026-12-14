@@ -248,6 +248,14 @@
   the checkpoint records the backbone name, the random-weight flag, the rank and
   the grid reader, and a load refuses a run whose settings differ.
 
+- **A run resumes from its last epoch:** a target-AP LoRA fold takes about 9.5 h
+  on the laptop, longer than it stays on, so `train.py` rewrites
+  `progress.pt` after every epoch with the finished folds and the fold in training
+  (trainable weights, optimiser, schedule, random streams, best epoch so far). The
+  file is written aside and renamed, so a stop mid-write leaves the previous copy.
+  A restart with other settings is refused. Tested on CPU: a run killed mid-fold
+  and restarted matched an uninterrupted one in every selection metric.
+
 - **Android as a reference rule:** AOSP's `ThroughputScorer` and
   `ThroughputPredictor` are reproduced in `baselines/android_throughput.py`, but
   nothing imports that file and no Android number is reported. The rule needs the
@@ -256,3 +264,192 @@
   rejected: it is the medium as the client hears it rather than as the AP hears
   it, and it is already an input to our own models, so it would compare a feature
   rather than compare Android. The file waits on BSS Load.
+
+# Simulator v2: throughput prediction
+
+The task became throughput prediction on 2026-11-13. The entries above describe
+the v1 simulator, which was tuned to make AP selection non-trivial; these describe
+`sim/my-wifi-test.cc` and `scripts/simulate/run_sweep.py` as they are now.
+
+- **Regimes are sampled, not tuned:** every nuisance parameter is a per-topology
+  draw recorded in `metadata.json`. A regressor is judged on coverage of the
+  regime space, so no single value has to be defended; the ranges do.
+- **Path loss:** TGax residential model at 2.4 GHz (IEEE 802.11-14/0980r16),
+  40.05 dB at 1 m with no frequency term, since TGax evaluates every channel of
+  the band at 2.4 GHz; 5 dB per wall and 5 dB iid shadowing per link. It
+  replaces a log-distance exponent of 3 that had no source.
+- **Band:** 2.4 GHz, channels 1, 6 and 11 at 20 MHz, one drawn per AP, as in
+  TGax scenario 1. 802.11n at 20 MHz is the common 2.4 GHz setup, so the
+  radio stays realistic; 5 GHz would need 802.11ac at 80 MHz and a new
+  observation definition. Clients and crowding are measured to sit largely at 2.4 GHz
+  (Biswas 2015; no later band mix found). Microwave and Bluetooth interference
+  exist at 2.4 GHz and are not modelled: a declared gap. The candidate's
+  radios park on 5 GHz channel 149 when they must hear nothing, because no
+  2.4 GHz channel is quiet in ns-3: it delivers a transmission to every radio
+  whose channel meets the transmit band widened by 20 MHz each side, which
+  from 1, 6 and 11 spans the band, and each delivery draws fading. The
+  scanners switch off when the window ends instead: retuned to 5 GHz, one
+  could be handed a 2.4 GHz frame already in flight. At 2.4 GHz beacons and
+  other management frames go out as DSSS at 1 Mbit/s, ns-3's default mode in
+  the band, as on many 2.4 GHz APs, which keep the 802.11b basic rate for
+  beacons. A shortcut: Minstrel-HT builds its airtime tables
+  once, for the band a radio starts on, so the candidate's omit the 6 us
+  signal extension of 2.4 GHz.
+- **Floor:** two rows of 10 m rooms, as in the TGax residential scenario; 2 to 6
+  columns. The upper bound is a choice, made to bound run time.
+- **AP placement:** distinct rooms at random, uniform inside the room (TGax
+  residential). 2 to 8 APs; 8 is the v1 maximum and within the models' 16 identities.
+- **Stations:** a room's count is Poisson with a gamma-distributed mean. Mean
+  occupancy is log-uniform on 0.3 to 4 per room and the gamma shape log-uniform on
+  0.3 to 10; both ranges are choices. Small shapes give crowded rooms, which
+  replaces the hotspot discs.
+- **Background traffic:** each station has one UDP flow, uplink or downlink by a
+  per-topology probability uniform on 0 to 1. Sessions and pauses are
+  exponential, their means log-uniform on 0.3 to 30 s per station: from under one
+  sweep pass to longer than the run. That range is a choice. Without on/off
+  traffic the listening window is close to a sufficient statistic of the future.
+  Exponential lengths make a period's age tell nothing about how long it goes on.
+  They are a choice, untested against heavy tails on this corpus.
+- **Heavy-tailed sessions (`sessionShape`):** an option, off in the corpus:
+  Pareto of shape 1.5 at the same means, every flow started in the long-run
+  state of its on/off process, so a period's age tells how long it goes on and
+  nothing else changes. 1.5 is what Crovella and Bestavros (1997) report for
+  user think times on a wired network in 1995; no measurement of Wi-Fi session
+  persistence at the scale of seconds was found. Replicated futures under heavy
+  tails redraw each period in force at the join given its age.
+- **Offered load:** log-normal per station, sigma 0.9 as before, the median
+  log-uniform on 0.3 to 10 Mbit/s per topology (a choice). The cap is 80 Mbit/s,
+  above the top PHY rate, so capped stations are full-buffer as in TGax.
+- **TCP flows:** the simulator can write the same Poisson offer to a TCP socket
+  (Cubic, 1448-byte segments), ending at the AP; a bulk transfer and a wired
+  segment behind the AP are not modelled, a shortcut. The corpus sets
+  `tcpFraction` to 0, a choice, so every flow is UDP: the simpler problem
+  comes first. `run_sweep.py` keeps one unused draw so the seed stream is the
+  one the corpus was made with.
+- **Target AP:** drawn among APs whose mean power at the candidate is at least
+  -88 dBm, 6 dB under preamble detection (a choice). One label per scan buys more
+  distinct observations per simulated second than one label per AP. The floor
+  tests the AP's power at the candidate, 5 dB above the candidate's at the AP;
+  we test this direction because a client judges an AP by the beacons it hears.
+- **Matched and replicated topologies:** one topology in ten is simulated once
+  per AP, to score selection as a secondary metric. With `--futures`, another one
+  in ten repeats the drawn AP under 5 futures, which measures the label's spread
+  given the observation; the corpus (`data/runs_v2`) ran without it. Both
+  fractions are choices.
+- **Extra labels:** per-second delivered bytes, transmit time, mean PHY rate,
+  data frames sent and acknowledged, association delay. Delay and loss were not
+  recorded: for a saturated UDP sender they are functions of throughput.
+- **Radio and MAC:** 802.11n, one spatial stream, Minstrel-HT on every device;
+  the rest are ns-3 defaults, none overridden: long guard interval, A-MPDU up to
+  65,535 bytes, RTS/CTS never (threshold at its maximum), 7 dB noise figure,
+  102.4 ms beacons. All are choices; 802.11n at one stream predates the gear of
+  today's deployments.
+- **Fading:** time-correlated Nakagami, m = 1.4. Each node pair has one
+  Ornstein-Uhlenbeck process z, stepped on a fixed 10 ms grid and held between
+  steps; the power gain is the Gamma(m, 1/m) quantile of the normal CDF of z,
+  read from a 2401-point table, so every instant is Nakagami and the path is
+  continuous. The time constant is 3/(4 pi fd) = 1.19 s at a Doppler of 0.2 Hz
+  (0.089 km/h at 2.437 GHz), a choice for near-static indoor links. m = 1.4 fits
+  a Monte Carlo of a 15 ns exponential delay profile, like TGn Model B but not
+  its tap table: a shortcut. Grid steps up to the join at 8 s draw from
+  `rngSeed`, later ones from `futureSeed`, so the path depends only on the pair
+  and the time, matched runs share the fading heard while listening, and futures
+  redraw what follows. Shortcuts: one process serves both directions and every
+  channel; no per-subcarrier fading; reading power correlation as the square of
+  field correlation is exact only for Rayleigh fading.
+- **Transmit power:** the TGax common parameters: 20 dBm at APs and 15 dBm at
+  stations, which TGax gives per antenna, on the one antenna every device here
+  has; antenna gain 0 dBi at APs and -2 dBi at stations, applied on
+  transmit and on receive; the candidate and its listening radios are
+  stations. The candidate's mean power from each AP, which draws the target
+  AP, uses the same numbers, so the association model and the channel agree.
+  The strongest AP's downlink SNR then has a median near 57 dB on the first 20
+  deployments (uplink about 52 dB, an estimate), against about 28 dB measured in
+  deployed networks (Biswas 2015): the corpus covers high-SNR links far more
+  than real deployments do. A declared coverage gap.
+- **Noise floor with sessions redrawn (`redrawSessions`):** `futureSeed` alone keeps
+  every session and pause that was in force at the join, so its replicates share
+  how long the traffic heard during the observation goes on. The observation
+  cannot tell that length, since session and pause lengths are exponential, so
+  the replicates that measure the floor redraw them at the join. The corpus runs
+  (`__draw`, `__ap`, `__f`) do not use the flag and are unchanged.
+- **Time-scrambled control (`tf/train.py --scramble-time`):** the frame model is
+  trained and scored on scans whose frame offsets, pass order and carrier-sense
+  sample order are drawn at random, which leaves each dwell's frames and
+  aggregates intact. It measures what the model gains from time order. Per-frame
+  idle gaps are kept: they are a property of each frame, not of the order.
+
+# Evaluation protocol for v2
+
+- **One held-out set of topologies:** every v2 model, from the rules to the
+  LLM backbones, is trained, selected and scored on the fold-0 split of
+  `common/splits.py` (test fold 0, validation fold 1, training the rest), and
+  only that split is reported. Five-fold means are not reported for v2: the
+  LLM backbones cannot afford them, and every model must face the same test
+  set. Decided 2026-12-14.
+- **MAE is the yardstick:** it scores every comparison and picks each model's
+  epoch and hyperparameters on validation; it is not the training loss.
+- **Gaps between models** get intervals from a paired bootstrap over test
+  topologies (`scratch_v2/paired_bootstrap.py`, 5,000 resamples).
+
+# Analysis tools
+
+- **Per-station check (`scratch_v2/station_features.py`):** airtime is attributed
+  by transmitter address; frames without one count as overhead nobody owns. The
+  five largest transmitters are kept as columns; five is a choice.
+
+# Fold-0 seed study and two refinements
+
+- **`tf/train.py --seed`:** separates the seed from the fold so one fold can be
+  trained several times; it defaults to the fold.
+  Three seeds per arm is a choice set by the laptop's time (about 45 min a run).
+- **`--numeric-embedding`:** every scalar (frame features, cell aggregates, AP
+  descriptor) gets its own periodic embedding before its first linear layer:
+  the value beside cos(2π f x + φ) at 16 learned frequencies projected to 3
+  columns (RealMLP's PBLD; Gorishniy et al. 2022, Holzmüller et al. 2024).
+  16 frequencies, σ = 0.1 and 3 output columns are choices, not tuned.
+- **`--readout pool`:** the ablation of the AP-query decoder: each AP row is
+  joined by an MLP to the mean of the scan's real cells, with no cross-attention,
+  no readout bias and no row-to-row attention. Only joint_ap takes it.
+- **Null MLP (`scratch_v2/null_mlp.py`):** an sklearn MLP on the same aggregate
+  rows the trees read, its width, depth and L2 chosen on validation at seed 0
+  from a grid that includes the number of epochs (25-200), log or raw target as
+  for the trees. Inputs are quantile-normalised, since mean-std scaling breaks
+  plain MLPs on sentinel and heavy-tailed columns (Gorishniy et al. 2022).
+- **Tree seeds:** the chosen settings refitted at seeds 0-2. hist_gbr without
+  early stopping is deterministic, so its seed spread is zero by construction.
+
+# Training levers and the tabular bar
+
+- **Secondary readouts (`tf/train.py`):** every trained fold also predicts the
+  test APs from the final-epoch weights, an EMA of the weights updated every
+  step, and the equal average of the last 15 epochs' end weights (SWA). The
+  kept epoch stays the primary readout; the others are reported, never used to
+  choose. A half-life of 1 epoch and a 15-epoch window are choices. The model
+  has only LayerNorm, so averaged weights need no statistics recomputed.
+- **`--adam-beta2`, `--width`:** β2 = 0.95 is RealMLP's setting (their
+  ablation: +22.8% regression error at 0.999); width ×2 is the capacity check.
+  Width also rescales the identity-tag length (TAG_LENGTH / √width), so it moves
+  the initialisation too.
+- **Margin m = 0.1 Mbit/s** in arm_compare.py's decision rule: a placeholder
+  fixed before the G1 results, about 2% of the MAE; no gain smaller than it
+  changes what a user would pick.
+- **Selecting a training arm:** the lowest 2-seed mean of the last-10-epoch
+  validation MAE, beating the base rerun by more than m; its seed SD is lower
+  than the kept epoch's. The kept epoch's test MAE is what is reported.
+- **Tabular bar (`scratch_v2/tabular_bar.py`):** hist_gbr under 64 random
+  settings (learning rate 0.01-0.2 log-uniform, 200-1600 rounds, 7-127 leaves,
+  leaf size 2-64, L2 1e-3-10, feature fraction 0.5-1, squared or absolute
+  loss), log or raw target, chosen on validation; the space and the 64 draws
+  are choices. TabPFN uses the v2 weights, as later ones are gated behind a
+  licence account; TabPFN and TabICL run at their defaults, predicting the
+  median, and are each an 8-view ensemble internally, so they compare with the
+  encoder's seed ensemble as well as its single model. Every tabular
+  prediction is clipped at 0, as the encoder's are.
+- **Analytical estimate T̂ = 0.6 · R(RSSI) · max(1 − b, 1/(n + 1)),** frozen from
+  the limit argument before any fit: R is the fastest 802.11n MCS (20 MHz, one
+  stream, long GI) whose minimum receiver sensitivity (IEEE 802.11-2020 Table
+  19-23) the mean beacon RSSI meets; b is the channel's CCA busy fraction; n
+  sums the transmitters of every BSS discovered on the AP's channel, read from
+  the cache, since the table keeps only the labelled APs. The mean replaces the median the plan named, which the
+  table does not keep. The 0.6 MAC efficiency is a choice.
