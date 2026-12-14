@@ -12,7 +12,11 @@ not track. Where something was not recorded at the time, the entry says so.
 - Compiler on 14 Dec 2026: GCC 16.2.1 (Fedora). The compiler used for earlier
   builds was not recorded. ns-3 gives identical output for identical seeds on one
   binary; a rebuild with another compiler or maths library may not be bit-identical.
-- Python environment: `.venv` at the repository root.
+- The v2 corpus binary was built with ns-3's `release` profile: inferred, since it
+  links the unsuffixed libraries (built 17 Nov 2026), carries no debug
+  information and no AVX or FMA instructions. The profile was not recorded.
+- Python environment: `.venv` at the repository root, Python 3.14.6, packages
+  pinned in `requirements.txt`.
 - Seeds: one sweep seed per corpus (`--sweep-seed`, default 1234). Each topology's
   `topologySeed`, `candidateSeed` and `rngSeed` are derived from it by
   `random.Random` keyed on a string holding the sweep seed and the topology index,
