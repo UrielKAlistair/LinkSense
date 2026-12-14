@@ -22,6 +22,14 @@ OUTPUT, in out_dir (results/<model> unless given)
   training.json     per fold: the epoch kept and the validation curve
   fold<k>.pt        the model kept for fold k, with the statistics its inputs
                     were standardised by
+  progress.pt       the run so far, rewritten after every epoch: started again
+                    with the same settings, a run carries on from it
+  test_predictions_fold<k>.csv  each test AP of fold k: its scan, label,
+                    predicted throughput, and the predicted log1p mean and
+                    standard deviation, for paired comparisons and conformal
+                    intervals
+  test_predictions_fold<k>_<readout>.csv  the same from the secondary
+                    readouts of a trained fold: final, ema and swa weights
 
 PROCESS, per fold
   1. Take the scans of fold k as the test set and of fold k+1 as the
@@ -35,6 +43,7 @@ PROCESS, per fold
      the validation scans, Spearman breaking ties.
   4. Predict each test AP's throughput with an interval, and score it and the
      reference rules with common.evaluate.
+  5. Predict the test APs again from each secondary readout.
 
 Run:
   .venv/bin/python3 scripts/tf/train.py data/cache \
@@ -50,6 +59,7 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -62,11 +72,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from scripts.tf.binned_model import BinnedModel  # noqa: E402
 from scripts.tf.cache_dataset import NO_AP  # noqa: E402
+from scripts.tf.cell_grid_model import READOUTS  # noqa: E402
 from scripts.tf.joint_ap_model import JointAPModel  # noqa: E402
 from scripts.tf.layers import TAG_MODES, CellBatch  # noqa: E402
 from scripts.tf.target_ap_model import TargetAPModel  # noqa: E402
 from scripts.common.evaluate import (LABEL_COL, SCAN_COL, all_metrics,  # noqa: E402
                                      selection_metrics, validation_selection_key)
+from scripts.common.projection import SCAN_CHANNELS  # noqa: E402
 from scripts.common.splits import N_FOLDS, split_rows_by_topology  # noqa: E402
 
 CellModel = JointAPModel | TargetAPModel | BinnedModel
@@ -83,6 +95,12 @@ CellModel = JointAPModel | TargetAPModel | BinnedModel
 
 # Epochs trained on squared error before the loss adds the predicted variance.
 WARMUP_EPOCHS = 5
+
+# The secondary readouts, predicted beside the kept epoch: the weights after
+# the last epoch, an exponential moving average of the weights updated every
+# step, and the equal average of the last SWA_EPOCHS epochs' end weights.
+EMA_HALF_LIFE_EPOCHS = 1.0
+SWA_EPOCHS = 15
 
 # What the head's outputs mean and what is fitted to them.
 OBJECTIVES = ("gaussian", "ranking")
@@ -105,7 +123,8 @@ LLM_OPTIMISER = OptimiserDefaults(lr=1e-4, weight_decay=1e-4)
 Z_50, Z_90 = 0.6745, 1.6449
 
 
-def run_fold(cache: Cache, fold: int, args: argparse.Namespace) -> tuple[pd.DataFrame, dict]:
+def run_fold(cache: Cache, fold: int, args: argparse.Namespace,
+             progress: Progress | None) -> tuple[pd.DataFrame, dict]:
     """Train and score one fold: one row per model and reference rule, and the
     record of its training."""
     # 1. Split by topology, this fold testing and the next validating.
@@ -119,15 +138,17 @@ def run_fold(cache: Cache, fold: int, args: argparse.Namespace) -> tuple[pd.Data
         model, scale, record = load_fold(cache, fold, args)
     else:
         scale = Scale([cache.scans[i] for i in train_scans])
-        # The fold index doubles as the seed for the initial weights and for
-        # the frames each batch samples, so a fold is reproducible on its own.
-        # Seeding precedes build_model, which draws every initial weight.
-        torch.manual_seed(fold)
+        # The seed, the fold index unless --seed names another, fixes the initial
+        # weights and the frames each batch samples, so a fold is reproducible
+        # on its own. Seeding precedes build_model, which draws every initial weight.
+        seed = fold if args.seed is None else args.seed
+        torch.manual_seed(seed)
         model = build_model(cache, args)
-        record = train(model, cache, train_scans, val_scans, scale, args,
-                       np.random.default_rng(fold))
+        record, readouts = train(model, cache, train_scans, val_scans, scale, args,
+                                 np.random.default_rng(seed), fold, progress)
         torch.save({"model": args.model, "grid_reader": args.grid_reader,
                     "objective": args.objective,
+                    "decoder_passes": args.decoder_passes,
                     "state_dict": trainable_state(model),
                     "scale": dataclasses.asdict(scale.state()),
                     "frame_names": cache.frame_names,
@@ -138,9 +159,30 @@ def run_fold(cache: Cache, fold: int, args: argparse.Namespace) -> tuple[pd.Data
                     "lora_rank": args.lora_rank},
                    args.out / f"fold{fold}.pt")
 
-    # 4. Predict the test APs, and score them against the reference rules.
+    # 4. Predict the test APs, score them against the reference rules, and
+    #    keep each AP's prediction.
     mu, log_var = predict(model, cache, test_scans, scale, args)
     results = score(cache, test_scans, mu, log_var, scale, args.model, args.objective)
+    predictions = ap_frame(cache, test_scans)
+    predictions["pred"] = throughput_mbps(labelled(cache, test_scans, mu), scale)
+    predictions["pred_log1p_mean"] = scale.log1p_throughput(labelled(cache, test_scans, mu))
+    predictions["pred_log1p_sd"] = (np.exp(0.5 * labelled(cache, test_scans, log_var))
+                                    * scale.target_std)
+    predictions.to_csv(args.out / f"test_predictions_fold{fold}.csv", index=False)
+
+    # 5. The secondary readouts, each loaded over the kept weights in turn.
+    if not args.evaluate_only:
+        for name, state in readouts.items():
+            model.load_state_dict(state, strict=False)
+            mu, log_var = predict(model, cache, test_scans, scale, args)
+            predictions = ap_frame(cache, test_scans)
+            predictions["pred"] = throughput_mbps(labelled(cache, test_scans, mu), scale)
+            predictions["pred_log1p_mean"] = scale.log1p_throughput(
+                labelled(cache, test_scans, mu))
+            predictions["pred_log1p_sd"] = (np.exp(0.5 * labelled(cache, test_scans, log_var))
+                                            * scale.target_std)
+            predictions.to_csv(args.out / f"test_predictions_fold{fold}_{name}.csv",
+                               index=False)
     record.update(train=len(train_scans), val=len(val_scans), test=len(test_scans))
     return results, record
 
@@ -149,7 +191,7 @@ def build_model(cache: Cache, args: argparse.Namespace) -> CellModel:
     """An untrained model of the kind --model names, sized to the cache."""
     sizes = (len(cache.frame_names), len(cache.aggregate_names), len(cache.descriptor_names))
     if args.model == "binned":
-        return BinnedModel(len(cache.aggregate_names)).to(args.device)
+        return BinnedModel(len(cache.aggregate_names), cache.n_dwells).to(args.device)
 
     reader = None
     if args.grid_reader == "llm":
@@ -164,11 +206,13 @@ def build_model(cache: Cache, args: argparse.Namespace) -> CellModel:
     shared = dict(readout_bias=not args.no_readout_bias,
                   encoder_bias=not args.no_encoder_bias, tag_mode=args.tag_mode,
                   tag_scale=args.tag_scale, grid_reader=reader,
-                  layers=0 if reader else 2)
+                  layers=0 if reader else 2, width=args.width,
+                  decoder_passes=args.decoder_passes,
+                  n_dwells=cache.n_dwells, numeric_embedding=args.numeric_embedding)
     if args.model == "joint_ap":
         return JointAPModel(*sizes, n_identities=args.identities,
                             ap_identity_tag=not args.no_identity_tag,
-                            **shared).to(args.device)
+                            readout=args.readout, **shared).to(args.device)
     return TargetAPModel(*sizes, role_tag=not args.no_identity_tag,
                          fixed_role_codes=args.fixed_role_codes,
                          **shared).to(args.device)
@@ -221,6 +265,9 @@ def load_fold(cache: Cache, fold: int, args: argparse.Namespace
             f"{path} was trained under the "
             f"{checkpoint.get('objective', 'gaussian')} objective and this run "
             f"asks for {args.objective}; its outputs do not mean the same thing")
+    if checkpoint.get("decoder_passes", 1) != args.decoder_passes:
+        raise ValueError(f"{path} was trained with {checkpoint.get('decoder_passes', 1)} decoder "
+                         f"passes and --decoder-passes asks for {args.decoder_passes}")
     if checkpoint.get("grid_reader", "native") != args.grid_reader:
         raise ValueError(f"{path} was trained with the "
                          f"{checkpoint.get('grid_reader', 'native')} grid reader "
@@ -251,6 +298,59 @@ def load_fold(cache: Cache, fold: int, args: argparse.Namespace
             f"its entries are unexpected {list(unexpected)[:3]}")
     print(f"    scoring the model saved in {path}", flush=True)
     return model, Scale.restore(checkpoint["scale"]), {"loaded": str(path)}
+
+
+# ---------------------------------------------------------------------------
+# Progress on disk
+# ---------------------------------------------------------------------------
+
+# A run can be stopped at any moment and started again. After every epoch it
+# rewrites one file holding the folds it has finished and, for the fold in
+# training, everything the next epoch depends on. A stop costs the epoch it
+# interrupts and nothing else.
+
+class Progress:
+    """The run so far, in out_dir/progress.pt.
+
+    `finished` maps each finished fold to its scores and training record.
+    `training` is the fold in training at the end of its latest epoch: its
+    trainable weights, optimiser, schedule, random streams and best epoch so
+    far, or None between folds.
+    """
+
+    def __init__(self, args: argparse.Namespace):
+        self.path = args.out / "progress.pt"
+        self.settings = {name: str(value) for name, value in vars(args).items()}
+        self.finished, self.training = {}, None
+        if self.path.exists():
+            saved = torch.load(self.path, map_location="cpu", weights_only=False)
+            if saved["settings"] != self.settings:
+                raise SystemExit(f"{self.path} was written by a run with other "
+                                 "settings; move it aside to start afresh")
+            self.finished, self.training = saved["finished"], saved["training"]
+
+    def resume(self, fold: int) -> dict | None:
+        """The saved state of this fold's training, if it was stopped midway."""
+        if self.training is not None and self.training["fold"] == fold:
+            return self.training
+        return None
+
+    def end_epoch(self, fold: int, state: dict) -> None:
+        self.training = {"fold": fold, **state}
+        self.save()
+
+    def end_fold(self, fold: int, results: pd.DataFrame, record: dict) -> None:
+        self.finished[fold] = (results.to_dict("records"), record)
+        self.training = None
+        self.save()
+
+    def save(self) -> None:
+        # Written aside and then renamed over the old file in one step, so a
+        # stop mid-write leaves the previous epoch's file whole.
+        partial = self.path.with_suffix(".partial")
+        torch.save({"settings": self.settings, "finished": self.finished,
+                    "training": self.training}, partial)
+        os.replace(partial, self.path)
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +399,8 @@ class Cache:
         self.scans = [read_scan(cache_dir / f"{scan_id}.npz", scan_id, topology_id,
                                 offset_column)
                       for scan_id, topology_id in zip(index["scan_ids"], self.topology_ids)]
+        # Every scan's window holds the same sweep.
+        self.n_dwells = len(self.scans[0].dwell_channel)
 
 
 def read_scan(path: Path, scan_id: str, topology_id: str,
@@ -387,7 +489,8 @@ class Scale:
         self.ap_cells = ColumnScale(
             [scan.cell_aggregates[~scan.cell_is_channel] for scan in scans])
         self.descriptors = ColumnScale([scan.descriptors for scan in scans])
-        targets = np.log1p(np.concatenate([scan.labels for scan in scans]).astype(np.float64))
+        labels = np.concatenate([scan.labels for scan in scans]).astype(np.float64)
+        targets = np.log1p(labels[np.isfinite(labels)])
         self.target_mean, self.target_std = float(targets.mean()), float(targets.std())
 
     def aggregates(self, scan: CachedScan) -> np.ndarray:
@@ -425,24 +528,48 @@ class Scale:
 
 def train(model: CellModel, cache: Cache, train_scans: np.ndarray,
           val_scans: np.ndarray, scale: Scale, args: argparse.Namespace,
-          rng: np.random.Generator) -> dict:
+          rng: np.random.Generator, fold: int, progress: Progress
+          ) -> tuple[dict, dict[str, dict]]:
     """Fit the model for args.epochs epochs, and leave it holding the epoch
-    whose means give the lowest validation regret, Spearman breaking ties.
+    whose means give the lowest validation MAE, RMSE breaking ties. Returns the
+    training record and the secondary readouts' weights.
 
     The learning rate falls from args.lr to zero along a cosine, one step per
     batch. Only epochs that trained on the full likelihood are kept, so the
-    model kept has a variance that was trained.
+    model kept has a variance that was trained. Each epoch ends by saving its
+    state to `progress`, and a fold found there carries on from it.
     """
     # Only what trains: the llm model's backbone is frozen, and handing its
     # parameters to AdamW would have it carry moment estimates for a billion of
     # them.
     training = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(training, lr=args.lr,
+    optimizer = torch.optim.AdamW(training, lr=args.lr, betas=(0.9, args.adam_beta2),
                                   weight_decay=args.weight_decay)
     batches = math.ceil(len(train_scans) / args.batch_size)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs * batches)
     best_key, best_epoch, best_state, curve = (math.inf, math.inf), None, None, []
-    for epoch in range(args.epochs):
+    first_epoch = 0
+    ema_keep = 0.5 ** (1 / (EMA_HALF_LIFE_EPOCHS * batches))
+    ema_state, swa_sum, swa_count = None, None, 0
+
+    saved = progress.resume(fold)
+    if saved is not None:
+        model.load_state_dict(saved["weights"], strict=False)
+        optimizer.load_state_dict(saved["optimizer"])
+        schedule.load_state_dict(saved["schedule"])
+        best_key, best_epoch = saved["best_key"], saved["best_epoch"]
+        best_state, curve = saved["best_state"], saved["curve"]
+        ema_state, swa_sum, swa_count = (saved["ema_state"], saved["swa_sum"],
+                                         saved["swa_count"])
+        rng.bit_generator.state = saved["numpy_rng"]
+        torch.set_rng_state(saved["torch_rng"])
+        if saved["cuda_rng"] is not None:
+            torch.cuda.set_rng_state_all(saved["cuda_rng"])
+        first_epoch = saved["epoch"] + 1
+        print(f"    carrying on from epoch {first_epoch}, saved in {progress.path}",
+              flush=True)
+
+    for epoch in range(first_epoch, args.epochs):
         started = time.time()
         model.train()
         # The warm-up exists so the variance cannot widen before the mean is
@@ -450,7 +577,7 @@ def train(model: CellModel, cache: Cache, train_scans: np.ndarray,
         ranking = args.objective == "ranking"
         with_variance = epoch >= WARMUP_EPOCHS
         keepable = ranking or with_variance
-        losses = []
+        losses, grad_norms = [], []
         order = rng.permutation(train_scans)
         for start in range(0, len(order), args.batch_size):
             batch, target, mask = make_batch(
@@ -463,22 +590,29 @@ def train(model: CellModel, cache: Cache, train_scans: np.ndarray,
                     gaussian_nll(mu.float(), log_var.float(), target, mask, with_variance))
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(training, 1.0)
+            grad_norms.append(torch.nn.utils.clip_grad_norm_(training, 1.0).item())
             optimizer.step()
             schedule.step()
             losses.append(loss.item())
+            ema_state = moving_average(ema_state, trainable_state(model), ema_keep)
+
+        if epoch >= args.epochs - SWA_EPOCHS:
+            swa_sum = moving_average(swa_sum, trainable_state(model), 1.0, keep_sum=True)
+            swa_count += 1
 
         mu, _ = predict(model, cache, val_scans, scale, args)
-        # The epoch kept is the one that decides best, ordered as the baselines
-        # order their grid. Only the ranking within a scan is read, so the
-        # standardised means serve as scores without being turned back to Mbps.
-        key = validation_selection_key(ap_frame(cache, val_scans), np.concatenate(mu))
+        # The epoch kept is the one that predicts best, ordered as the baselines
+        # order their grid.
+        val_frame = ap_frame(cache, val_scans)
+        key = validation_selection_key(
+            val_frame, throughput_mbps(labelled(cache, val_scans, mu), scale))
         curve.append({"epoch": epoch, "train_loss": float(np.mean(losses)),
-                      "val_regret_mbps": key[0], "val_spearman": -key[1],
+                      "val_mae_mbps": key[0], "val_rmse_mbps": key[1],
                       "lr": schedule.get_last_lr()[0],
+                      "grad_norm_before_clip": float(np.mean(grad_norms)),
                       "seconds": round(time.time() - started, 1)})
         print(f"    epoch {epoch:3d}  train {np.mean(losses):8.4f}  "
-              f"val regret {key[0]:.4f}  {time.time() - started:5.1f}s", flush=True)
+              f"val MAE {key[0]:.4f}  {time.time() - started:5.1f}s", flush=True)
         if keepable and key < best_key:
             best_key, best_epoch = key, epoch
             # What trains, and not the frozen backbone beside it: keeping the
@@ -487,11 +621,52 @@ def train(model: CellModel, cache: Cache, train_scans: np.ndarray,
             best_state = {k: v.detach().clone()
                           for k, v in trainable_state(model).items()}
 
+        progress.end_epoch(fold, {
+            "epoch": epoch, "weights": trainable_state(model),
+            "optimizer": optimizer.state_dict(), "schedule": schedule.state_dict(),
+            "best_key": best_key, "best_epoch": best_epoch,
+            "best_state": best_state, "curve": curve,
+            "ema_state": ema_state, "swa_sum": swa_sum, "swa_count": swa_count,
+            "numpy_rng": rng.bit_generator.state, "torch_rng": torch.get_rng_state(),
+            "cuda_rng": (torch.cuda.get_rng_state_all()
+                         if torch.cuda.is_available() else None)})
+
+    readouts = {"final": {k: v.detach().clone() for k, v in trainable_state(model).items()},
+                "ema": ema_state,
+                "swa": {k: v / swa_count for k, v in swa_sum.items()}}
+    readout_val_mae = {}
+    for name, state in readouts.items():
+        model.load_state_dict(state, strict=False)
+        mu, _ = predict(model, cache, val_scans, scale, args)
+        readout_val_mae[name] = validation_selection_key(
+            ap_frame(cache, val_scans),
+            throughput_mbps(labelled(cache, val_scans, mu), scale))[0]
+
     # Frozen parameters are absent from best_state and did not move, so they are
     # the only keys a load is allowed to find missing.
     model.load_state_dict(best_state, strict=False)
-    return {"best_epoch": best_epoch, "best_val_regret_mbps": best_key[0],
-            "best_val_spearman": -best_key[1], "curve": curve}
+    return ({"best_epoch": best_epoch, "best_val_mae_mbps": best_key[0],
+             "best_val_rmse_mbps": best_key[1],
+             "last10_val_mae_mbps": float(np.mean([c["val_mae_mbps"] for c in curve[-10:]])),
+             "readout_val_mae_mbps": readout_val_mae, "curve": curve},
+            readouts)
+
+
+def moving_average(average: dict | None, state: dict, keep: float,
+                   keep_sum: bool = False) -> dict:
+    """The float tensors of `state` folded into `average`: average*keep +
+    state*(1 - keep), or a running sum with keep_sum. Integer buffers are carried
+    over from the latest state."""
+    if average is None:
+        return {k: v.detach().clone() for k, v in state.items()}
+    for k, v in state.items():
+        if not v.is_floating_point():
+            average[k] = v.detach().clone()
+        elif keep_sum:
+            average[k] += v.detach()
+        else:
+            average[k].lerp_(v.detach(), 1 - keep)
+    return average
 
 
 def autocast(device: str):
@@ -552,7 +727,7 @@ def listnet_loss(score: torch.Tensor, target: torch.Tensor, mask: torch.Tensor,
 def make_batch(scans: list[CachedScan], scale: Scale, args: argparse.Namespace,
                rng: np.random.Generator | None) -> tuple[CellBatch, torch.Tensor, torch.Tensor]:
     """Scans padded into one CellBatch, with their standardised targets and
-    which APs are real.
+    which APs carry a label.
 
     Given rng, the batch is for training: a cell holding more than
     args.frame_cap frames keeps a random subset of them, and the APs take
@@ -581,7 +756,7 @@ def make_batch(scans: list[CachedScan], scale: Scale, args: argparse.Namespace,
     cell_mask = np.zeros((n_scans, n_cells), bool)
     descriptors = np.zeros((n_scans, n_aps, scans[0].descriptors.shape[1]), np.float32)
     ap_channel, ap_identity = (np.zeros((n_scans, n_aps), np.int64) for _ in range(2))
-    ap_mask = np.zeros((n_scans, n_aps), bool)
+    ap_mask, is_labelled = (np.zeros((n_scans, n_aps), bool) for _ in range(2))
     target = np.zeros((n_scans, n_aps), np.float32)
 
     for g, scan in enumerate(scans):
@@ -607,7 +782,12 @@ def make_batch(scans: list[CachedScan], scale: Scale, args: argparse.Namespace,
         descriptors[g, :aps] = scale.descriptors(scan.descriptors)
         ap_channel[g, :aps], ap_identity[g, :aps] = scan.ap_channels, identities
         ap_mask[g, :aps] = True
-        target[g, :aps] = scale.target(scan.labels)
+        is_labelled[g, :aps] = np.isfinite(scan.labels)
+        target[g, :aps] = scale.target(np.nan_to_num(scan.labels))
+
+    if args.scramble_time:
+        offsets, dwell, cca = scramble_time(offsets, dwell, cca, len(scans[0].dwell_channel),
+                                            rng or np.random.default_rng(0))
 
     to = lambda array: torch.from_numpy(array).to(args.device)  # noqa: E731
     batch = CellBatch(
@@ -618,7 +798,23 @@ def make_batch(scans: list[CachedScan], scale: Scale, args: argparse.Namespace,
         cell_channel=to(channel), cell_ap_identity=to(cell_identity),
         cell_mask=to(cell_mask), descriptors=to(descriptors),
         ap_channel=to(ap_channel), ap_identity=to(ap_identity), ap_mask=to(ap_mask))
-    return batch, to(target), to(ap_mask)
+    return batch, to(target), to(is_labelled)
+
+
+def scramble_time(offsets: np.ndarray, dwell: np.ndarray, cca: np.ndarray, n_dwells: int,
+                  rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A batch's time coordinates with what they say about time removed.
+
+    Every frame takes a random offset in its dwell, every scan has its passes
+    over the channels renumbered at random, and every cell's carrier-sense
+    samples are shuffled. Each cell keeps its frames and its channel, so the
+    scan reads as the same bag of dwells with no order among or inside them.
+    """
+    n_channels = len(SCAN_CHANNELS)
+    passes = np.stack([rng.permutation(n_dwells // n_channels) for _ in dwell])
+    renumbered = np.take_along_axis(passes, dwell // n_channels, axis=1) * n_channels
+    return (rng.random(len(offsets), dtype=np.float32), renumbered + dwell % n_channels,
+            rng.permuted(cca, axis=-1))
 
 
 def subsample(rows: np.ndarray, limit: int, rng: np.random.Generator | None) -> np.ndarray:
@@ -675,13 +871,14 @@ def score(cache: Cache, test_scans: np.ndarray, mu: list[np.ndarray],
         return pd.DataFrame([{
             "model": name,
             **{column: float("nan") for column in ("mae", "rmse", "r2", "r2_log")},
-            **selection_metrics(test_frame, np.concatenate(mu)),
+            **selection_metrics(test_frame, labelled(cache, test_scans, mu)),
             "coverage_50": float("nan"), "coverage_90": float("nan"),
             "mean_spread_log1p": float("nan"),
         }])
-    log_mean = scale.log1p_throughput(np.concatenate(mu))
-    log_spread = np.exp(0.5 * np.concatenate(log_var)) * scale.target_std
-    throughput = np.clip(np.expm1(log_mean), 0.0, None)
+    mu, log_var = (labelled(cache, test_scans, values) for values in (mu, log_var))
+    log_mean = scale.log1p_throughput(mu)
+    log_spread = np.exp(0.5 * log_var) * scale.target_std
+    throughput = throughput_mbps(mu, scale)
 
     miss = np.abs(np.log1p(test_frame[LABEL_COL].to_numpy()) - log_mean)
     return pd.DataFrame([{
@@ -694,11 +891,23 @@ def score(cache: Cache, test_scans: np.ndarray, mu: list[np.ndarray],
 
 
 def ap_frame(cache: Cache, positions: np.ndarray) -> pd.DataFrame:
-    """One row per discovered AP of the given scans: the two columns common.evaluate
+    """One row per labelled AP of the given scans: the two columns common.evaluate
     scores, which are the scan it belongs to and the throughput it delivered."""
     rows = [{SCAN_COL: cache.scans[i].scan_id, LABEL_COL: float(label)}
-            for i in positions for label in cache.scans[i].labels]
+            for i in positions for label in cache.scans[i].labels if np.isfinite(label)]
     return pd.DataFrame(rows)
+
+
+def labelled(cache: Cache, positions: np.ndarray, per_scan: list[np.ndarray]) -> np.ndarray:
+    """The per-AP values of the given scans, laid end to end as ap_frame lays
+    its rows: only the APs that carry a label."""
+    return np.concatenate([values[np.isfinite(cache.scans[i].labels)]
+                           for i, values in zip(positions, per_scan)])
+
+
+def throughput_mbps(standardised_mean: np.ndarray, scale: Scale) -> np.ndarray:
+    """The median of a prediction: expm1 of its log1p mean, never below zero."""
+    return np.clip(np.expm1(scale.log1p_throughput(standardised_mean)), 0.0, None)
 
 
 def main() -> int:
@@ -730,6 +939,10 @@ def main() -> int:
     parser.add_argument("--no-identity-tag", action="store_true",
                         help="drop the per-AP identity tag from the cell and question "
                              "vectors; for target_ap, drop the role tag instead")
+    parser.add_argument("--scramble-time", action="store_true",
+                        help="hand the model each scan with its time coordinates "
+                             "drawn at random: frame offsets, the order of the "
+                             "passes, and the order of carrier-sense samples")
     parser.add_argument("--fixed-role-codes", action="store_true",
                         help="for target_ap, use fixed orthogonal role directions "
                              "instead of learned role embeddings")
@@ -770,6 +983,21 @@ def main() -> int:
                         help="draw the backbone's frozen weights from its config "
                              "rather than its checkpoint: the control for whether "
                              "pretraining is what helped")
+    parser.add_argument("--decoder-passes", type=int, default=1,
+                        help="run the decoder blocks this many times with shared weights")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="seed for initial weights and frame sampling; "
+                             "the fold index by default")
+    parser.add_argument("--numeric-embedding", action="store_true",
+                        help="give every scalar input its own periodic embedding "
+                             "(PBLD) before its first linear layer")
+    parser.add_argument("--readout", choices=READOUTS, default="query",
+                        help="joint_ap only: question rows read the grid by "
+                             "cross-attention, or from its mean")
+    parser.add_argument("--adam-beta2", type=float, default=0.999,
+                        help="AdamW's second-moment decay")
+    parser.add_argument("--width", type=int, default=64,
+                        help="the model's token width (joint_ap and target_ap)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
     if args.rank_temperature < 0:
@@ -795,6 +1023,7 @@ def main() -> int:
                  else [args.only_fold])
     args.out = args.out or Path("results") / args.model
     args.out.mkdir(parents=True, exist_ok=True)
+    progress = None if args.evaluate_only else Progress(args)
 
     started = time.time()
     cache = Cache(args.cache_dir)
@@ -804,7 +1033,14 @@ def main() -> int:
     results, records = [], {}
     for fold in rotations:
         print(f"\n--- fold {fold} ---", flush=True)
-        fold_results, record = run_fold(cache, fold, args)
+        if progress is not None and fold in progress.finished:
+            rows, record = progress.finished[fold]
+            fold_results = pd.DataFrame(rows)
+            print(f"    finished earlier, read from {progress.path}", flush=True)
+        else:
+            fold_results, record = run_fold(cache, fold, args, progress)
+            if progress is not None:
+                progress.end_fold(fold, fold_results, record)
         fold_results.insert(0, "fold", fold)
         results.append(fold_results)
         records[f"fold{fold}"] = record

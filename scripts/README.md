@@ -33,10 +33,10 @@ redrawing it. A rerun resumes: runs already on disk are left alone.
 
 ## 2. Dataset generation
 
-The simulator gives each of its scanner radios a channel of its own, all four
-listening for the whole window at once. `common/projection.py` projects that
+The simulator gives each occupied channel a scanner radio of its own, all of
+them listening for the whole window at once. `common/projection.py` projects that
 recording down onto what one real sweeping radio would have seen: a single radio
-dwelling on channels 36, 40, 44 and 48 in turn, keeping a frame only where it
+dwelling on channels 1, 6 and 11 in turn, keeping a frame only where it
 was tuned to that channel, and done retuning, for the whole transmission.
 
 `tf/cache_dataset.py` consumes the projection. It reads through every CSV the

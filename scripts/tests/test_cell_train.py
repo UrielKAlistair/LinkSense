@@ -9,11 +9,11 @@ import torch
 from scripts.tf.cache_dataset import NO_AP
 from scripts.tf.train import CachedScan, Scale, gaussian_nll, make_batch, subsample
 
-ARGS = argparse.Namespace(frame_cap=4, identities=16, device="cpu")
+ARGS = argparse.Namespace(frame_cap=4, identities=16, device="cpu", scramble_time=False)
 
 
 def scan(seed=0) -> CachedScan:
-    """Two dwells on channel 36, each with a channel cell and the cells of two
+    """Two dwells on channel 1, each with a channel cell and the cells of two
     discovered APs; frame i is in dwell i // 6 and belongs to AP i % 3, or to
     none when that is 2."""
     rng = np.random.default_rng(seed)
@@ -36,12 +36,12 @@ def scan(seed=0) -> CachedScan:
         frame_categories=rng.integers(0, 3, 12).astype(np.uint8),
         members=members,
         cell_is_channel=cell_ap == NO_AP,
-        cell_dwell=cell_dwell.astype(np.uint8), cell_channel=np.full(6, 36, np.uint8),
+        cell_dwell=cell_dwell.astype(np.uint8), cell_channel=np.full(6, 1, np.uint8),
         cell_ap=cell_ap, cell_aggregates=aggregates,
         cca_samples=rng.random((2, 109)).astype(np.float32),
-        dwell_channel=np.full(2, 36, np.uint8),
+        dwell_channel=np.full(2, 1, np.uint8),
         descriptors=rng.normal(size=(2, 4)).astype(np.float32),
-        labels=np.array([3.0, 8.0], np.float32), ap_channels=np.full(2, 36, np.uint8))
+        labels=np.array([3.0, 8.0], np.float32), ap_channels=np.full(2, 1, np.uint8))
 
 
 class SubsampleTests(unittest.TestCase):

@@ -67,7 +67,9 @@ class JointAPModel(CellGridModel):
         # in the bilinear form attention scores them with.
         tags = self.ap_identity(batch.ap_identity) if self.ap_identity_tag else None
         rows = self.build_rows(batch.descriptors, batch.ap_channel, tags)
-        bias = self.readout_mask(batch.ap_channel, batch.ap_identity,
+        if self.readout == "pool":
+            return self.pool_score(rows, grid, batch.cell_mask)
+        bias =self.readout_mask(batch.ap_channel, batch.ap_identity,
                                  batch.cell_channel, batch.cell_is_channel,
                                  batch.cell_ap_identity, batch.cell_mask, grid.dtype)
         return self.score(rows, grid, ~batch.ap_mask, bias)

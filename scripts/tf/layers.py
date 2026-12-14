@@ -25,14 +25,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from scripts.common.projection import DWELL_MS
+from scripts.common.projection import DWELL_MS, SCAN_CHANNELS
 from scripts.tf.cache_dataset import N_CATEGORIES
 
-# Channels 36, 40, 44 and 48 sit four apart, one 20 MHz step each: a channel's
-# index is its step from 36, and the distance between two falls in 0..3.
-FIRST_CHANNEL = 36
-CHANNEL_STEP = 4
-N_CHANNELS = 4
+# The scan channels sit evenly apart, 1, 6 and 11 five channel numbers (25 MHz)
+# apart: a channel's index is its step from the first, and the distance between
+# two falls in 0..2.
+FIRST_CHANNEL = SCAN_CHANNELS[0]
+CHANNEL_STEP = SCAN_CHANNELS[1] - SCAN_CHANNELS[0]
+N_CHANNELS = len(SCAN_CHANNELS)
 MAX_CHANNEL_DISTANCE = N_CHANNELS - 1
 
 # The predicted log variance is clamped to this range, which keeps exp(-log_var)
@@ -58,6 +59,12 @@ TAG_LENGTH = 4.0
 POSITION_WIDTH = 16
 POSITION_PERIODS = (2.0, 0.2 / DWELL_MS)    # in dwells
 
+# With --numeric-embedding, each scalar input gets this many learned
+# frequencies, drawn at this spread, projected to this many columns.
+PERIODIC_FREQUENCIES = 16
+PERIODIC_SIGMA = 0.1
+PERIODIC_OUT = 3
+
 
 def channel_index(channel: torch.Tensor) -> torch.Tensor:
     """Each channel's step from FIRST_CHANNEL. Padding carries channel 0 and
@@ -80,7 +87,7 @@ class CellBatch:
     cell_aggregates    (G, C, K)  over every frame of the cell, not only the M
     cell_cca           (G, C, S)  carrier sense, zero on AP cells
     cell_is_channel    (G, C)     a channel cell, else an AP cell
-    cell_dwell         (G, C)     which of the 52 dwells
+    cell_dwell         (G, C)     which dwell of the sweep
     cell_channel       (G, C)     the channel the radio was tuned to
     cell_ap_identity   (G, C)     identity of the AP an AP cell belongs to, else 0
     cell_mask          (G, C)     which cells are real
@@ -119,6 +126,42 @@ class CellBatch:
 # frame vectors attend to one another and are pooled, then joined with the
 # cell's aggregates and, on a channel cell, its carrier sense.
 
+class NumericEmbedding(nn.Module):
+    """Each standardised scalar becomes a short vector of its own: the value
+    itself beside a learned periodic code of it (RealMLP's PBLD). Every feature
+    has its own frequencies and projection; nothing is shared across features."""
+
+    def __init__(self, n_features: int):
+        super().__init__()
+        self.frequencies = nn.Parameter(
+            torch.randn(n_features, PERIODIC_FREQUENCIES) * PERIODIC_SIGMA)
+        self.phases = nn.Parameter(
+            (torch.rand(n_features, PERIODIC_FREQUENCIES) * 2 - 1) * math.pi)
+        self.projection = nn.Parameter(
+            torch.randn(n_features, PERIODIC_FREQUENCIES, PERIODIC_OUT)
+            / PERIODIC_FREQUENCIES ** 0.5)
+        self.bias = nn.Parameter(torch.zeros(n_features, PERIODIC_OUT))
+
+    @staticmethod
+    def width(n_features: int) -> int:
+        return n_features * (1 + PERIODIC_OUT)
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        """(..., n) values to (..., n * (1 + PERIODIC_OUT))."""
+        codes = torch.cos(2 * math.pi * values.unsqueeze(-1) * self.frequencies
+                          + self.phases)
+        projected = torch.einsum("...nf,nfo->...no", codes, self.projection) + self.bias
+        return torch.cat([values.unsqueeze(-1), projected], dim=-1).flatten(-2)
+
+
+def numeric_input(n_features: int, is_embedded: bool) -> tuple[nn.Module, int]:
+    """What a block of scalars passes through before its first linear layer,
+    and how many columns come out."""
+    if is_embedded:
+        return NumericEmbedding(n_features), NumericEmbedding.width(n_features)
+    return nn.Identity(), n_features
+
+
 class FrameEncoder(nn.Module):
     """One vector per decoded frame: what it was, and when in its dwell it began.
 
@@ -126,10 +169,11 @@ class FrameEncoder(nn.Module):
     began enters as a sinusoidal encoding in the last 16 columns.
     """
 
-    def __init__(self, n_features: int, width: int):
+    def __init__(self, n_features: int, width: int, numeric_embedding: bool = False):
         super().__init__()
         content = width - POSITION_WIDTH
-        self.linear = nn.Linear(n_features, content)
+        self.numbers, n_columns = numeric_input(n_features, numeric_embedding)
+        self.linear = nn.Linear(n_columns, content)
         self.category = nn.Embedding(N_CATEGORIES, content)
         nn.init.normal_(self.category.weight, std=0.02)
         self.out = nn.Linear(content, content)
@@ -140,7 +184,8 @@ class FrameEncoder(nn.Module):
 
     def forward(self, frames: torch.Tensor, categories: torch.Tensor,
                 offsets: torch.Tensor) -> torch.Tensor:
-        content = self.out(F.gelu(self.linear(frames) + self.category(categories)))
+        content = self.out(F.gelu(self.linear(self.numbers(frames))
+                                  + self.category(categories)))
         angles = offsets.unsqueeze(-1) * self.frequencies
         position = torch.cat([angles.sin(), angles.cos()], dim=-1)
         return torch.cat([content, position], dim=-1)
@@ -204,8 +249,9 @@ class CellEncoder(nn.Module):
     """
 
     def __init__(self, n_aggregates: int, width: int, heads: int, dropout: float,
-                 out_width: int | None = None):
+                 out_width: int | None = None, numeric_embedding: bool = False):
         super().__init__()
+        self.numbers, n_aggregates = numeric_input(n_aggregates, numeric_embedding)
         # The frames arrive at `width`; out_width is what the cell token leaves
         # at, which is narrower when the tags are given dimensions of their own.
         out_width = width if out_width is None else out_width
@@ -238,7 +284,7 @@ class CellEncoder(nn.Module):
         frame_rows = batch.cell_members.flatten(0, 1)
         is_member = batch.cell_member_mask.flatten(0, 1)
         is_channel = batch.cell_is_channel.flatten()
-        aggregates = batch.cell_aggregates.flatten(0, 1)
+        aggregates = self.numbers(batch.cell_aggregates.flatten(0, 1))
         carrier_sense = batch.cell_cca.flatten(0, 1)
         frame_counts = is_member.sum(dim=1)
 
@@ -372,7 +418,7 @@ class NativeGridReader(nn.ModuleList):
 def channel_distance_bias(table: torch.Tensor, asking_channel: torch.Tensor,
                           read_channel: torch.Tensor) -> torch.Tensor:
     """Each head's learned number for how far each read token's channel lies
-    from each asking token's, in 20 MHz steps: (B, heads, Q, C) from a
+    from each asking token's, in steps between scan channels: (B, heads, Q, C) from a
     (heads, MAX_CHANNEL_DISTANCE + 1) table, (B, Q) asking channels and (B, C)
     read ones."""
     distance = asking_channel[:, :, None] - read_channel[:, None, :]

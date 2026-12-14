@@ -39,8 +39,12 @@ from scripts.tf.layers import (LOG_VAR_RANGE, MAX_CHANNEL_DISTANCE, N_CHANNELS,
                                TAG_LENGTH, TAG_MODES, CellBatch,
                                CellEncoder, CodeBook, DecoderBlock, FrameEncoder,
                                NativeGridReader, channel_index,
-                               cross_attention_bias, orthogonal_tags, padding_bias,
-                               sinusoid_tags)
+                               cross_attention_bias, numeric_input, orthogonal_tags,
+                               padding_bias, sinusoid_tags)
+
+# How the question rows read the grid: by cross-attention through the decoder
+# blocks, or from the grid's average joined to each row.
+READOUTS = ("query", "pool")
 
 
 class CellGridModel(nn.Module):
@@ -51,21 +55,27 @@ class CellGridModel(nn.Module):
     compare = True
 
     def __init__(self, n_frame_features: int, n_aggregates: int, n_descriptor: int,
-                 n_dwells: int = 52, width: int = 64, heads: int = 4,
+                 n_dwells: int, width: int = 64, heads: int = 4,
                  cell_heads: int = 2, layers: int = 2, decoder_layers: int = 2,
-                 dropout: float = 0.1, readout_bias: bool = True,
+                 dropout: float = 0.1, decoder_passes: int = 1, readout_bias: bool = True,
                  encoder_bias: bool = True, tag_mode: str = "codes",
-                 tag_scale: float | None = None, grid_reader=None):
+                 tag_scale: float | None = None, grid_reader=None,
+                 numeric_embedding: bool = False, readout: str = "query"):
         super().__init__()
+        if readout not in READOUTS:
+            raise ValueError(f"readout must be one of {READOUTS}, not {readout!r}")
+        self.readout = readout
         if tag_mode not in TAG_MODES:
             raise ValueError(f"tag_mode must be one of {TAG_MODES}, not {tag_mode!r}")
         if tag_mode == "learned" and tag_scale is not None:
             raise ValueError("tag_scale applies only to fixed tags")
         self.heads = heads
+        # The decoder blocks run this many times, sharing weights.
+        self.decoder_passes = decoder_passes
         self.readout_bias = readout_bias
-        self.frames = FrameEncoder(n_frame_features, width)
+        self.frames = FrameEncoder(n_frame_features, width, numeric_embedding)
         self.cells = CellEncoder(n_aggregates, width, cell_heads, dropout,
-                                 out_width=width)
+                                 out_width=width, numeric_embedding=numeric_embedding)
 
         if tag_mode == "codes":
             # Fixed directions, one learnable length each. The flat tags take
@@ -90,12 +100,20 @@ class CellGridModel(nn.Module):
 
         self.encoder = (NativeGridReader(width, heads, dropout, layers, encoder_bias)
                         if grid_reader is None else grid_reader(width))
+        # The query readout lets the rows read the grid through decoder blocks;
+        # the pool readout averages the grid and joins it to each row by an MLP.
         self.decoder = nn.ModuleList(
             [DecoderBlock(width, heads, dropout, self.compare)
-             for _ in range(decoder_layers)])
+             for _ in range(decoder_layers if readout == "query" else 0)])
+        if readout == "pool":
+            self.pool_join = nn.Sequential(
+                nn.LayerNorm(2 * width), nn.Linear(2 * width, 2 * width), nn.GELU(),
+                nn.Dropout(dropout), nn.Linear(2 * width, width))
 
         self.question = nn.Parameter(torch.zeros(1, 1, width))
         nn.init.normal_(self.question, std=0.02)
+        self.descriptor_numbers, n_descriptor = numeric_input(n_descriptor,
+                                                              numeric_embedding)
         self.descriptor = nn.Sequential(
             nn.Linear(n_descriptor, width), nn.GELU(),
             nn.Linear(width, width))
@@ -179,7 +197,7 @@ class CellGridModel(nn.Module):
                    tags: torch.Tensor | None) -> torch.Tensor:
         """The question rows: a learned seed, the AP's window descriptor, and the
         tags that put a row in the same dimensions as the cells it will read."""
-        content = self.question + self.descriptor(descriptors)
+        content = self.question + self.descriptor(self.descriptor_numbers(descriptors))
         channel = self.channel(channel_index(ap_channel))
         return self.join(content, channel if tags is None else channel + tags)
 
@@ -199,7 +217,18 @@ class CellGridModel(nn.Module):
               row_padding: torch.Tensor | None, bias: torch.Tensor
               ) -> tuple[torch.Tensor, torch.Tensor]:
         """Stage 3: the rows read the grid, then the head reads the rows."""
-        for block in self.decoder:
-            rows = block(rows, grid, row_padding, bias)
+        for _ in range(self.decoder_passes):
+            for block in self.decoder:
+                rows = block(rows, grid, row_padding, bias)
         prediction = self.head(self.norm(rows))
+        return prediction[..., 0], prediction[..., 1].clamp(*LOG_VAR_RANGE)
+
+    def pool_score(self, rows: torch.Tensor, grid: torch.Tensor,
+                   cell_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage 3 for the pool readout: each row joins the mean of the scan's
+        real cells, and the head reads the result."""
+        is_real = cell_mask.unsqueeze(-1).to(grid.dtype)
+        mean = (grid * is_real).sum(dim=1) / is_real.sum(dim=1).clamp(min=1)
+        joined = torch.cat([rows, mean.unsqueeze(1).expand_as(rows)], dim=-1)
+        prediction = self.head(self.norm(rows + self.pool_join(joined)))
         return prediction[..., 0], prediction[..., 1].clamp(*LOG_VAR_RANGE)
