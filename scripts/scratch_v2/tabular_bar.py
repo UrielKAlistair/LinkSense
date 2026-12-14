@@ -28,7 +28,7 @@ PROCESS, per fold
   encoder's are.
 
 Run:
-  .venv/bin/python3 ~/workspace/wifi-band-2g4/scripts/scratch_v2/tabular_bar.py \
+  .venv/bin/python3 scripts/scratch_v2/tabular_bar.py \
       data/aggregate_v2.csv data/cache_v2 --out results/v2/arms/tabular_bar \
       --device cuda
 """

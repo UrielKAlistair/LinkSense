@@ -14,7 +14,7 @@ PROCESS
      fit it at seeds 0-2.
 
 Run:
-  .venv/bin/python3 ~/workspace/wifi-band-2g4/scripts/scratch_v2/null_mlp.py \
+  .venv/bin/python3 scripts/scratch_v2/null_mlp.py \
       data/aggregate_v2.csv results/v2/table/chosen_hparams.json \
       --out results/v2/arms/tabular_seeds
 """

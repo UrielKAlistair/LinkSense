@@ -16,7 +16,7 @@ PROCESS
      resample, and keep each model's difference from the reference.
 
 Run:
-  .venv/bin/python3 ~/workspace/wifi-band-2g4/scripts/scratch_v2/paired_bootstrap.py \
+  .venv/bin/python3 scripts/scratch_v2/paired_bootstrap.py \
       --table results/v2/table/test_predictions.csv \
       --cell encoder=results/v2/joint_ap/test_predictions_fold0.csv \
       --cell llm_1b=results/v2/llm_joint/test_predictions_fold0.csv \

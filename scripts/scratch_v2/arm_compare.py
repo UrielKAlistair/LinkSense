@@ -29,7 +29,7 @@ INPUT   --arm name=spec,spec,... ; a spec is one seed: a cell run's prediction
 OUTPUT  printed table, and JSON to --out
 
 Run:
-  .venv/bin/python3 ~/workspace/wifi-band-2g4/scripts/scratch_v2/arm_compare.py \
+  .venv/bin/python3 scripts/scratch_v2/arm_compare.py \
       --arm base=results/v2/joint_ap/test_predictions_fold0.csv,results/v2/arms/base_s1/test_predictions_fold0.csv,results/v2/arms/base_s2/test_predictions_fold0.csv \
       --arm pbld=... --arm pool=... --arm hist_gbr=... --arm mlp=... \
       --reference base --margin 0.1 --out results/v2/arms/compare_fold0.json
